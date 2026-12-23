@@ -1,0 +1,43 @@
+name: Bootstrap QQ Music plugin files
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bootstrap-qqmusic.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download and commit plugin.js and README.md
+        shell: bash
+        env:
+          PLUGIN_URL: https://aka.doubaocdn.com/s/2N3yGrCAdX
+          PLUGIN_SHA256: f9bab85bf64a492d355053af7fdd3808a16ac0a2810ca3a3504452e97b31dfda
+          README_URL: https://aka.doubaocdn.com/s/l9xxgMKENh
+          README_SHA256: 3cacf0e503ce0dd39e00f879002bfe974044160f9031d01c3b962b96204821e9
+        run: |
+          set -euo pipefail
+          mkdir -p plugins/qqmusic
+          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$PLUGIN_URL" -o plugins/qqmusic/plugin.js
+          echo "${PLUGIN_SHA256}  plugins/qqmusic/plugin.js" | sha256sum -c -
+          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$README_URL" -o README.md
+          echo "${README_SHA256}  README.md" | sha256sum -c -
+          node --check plugins/qqmusic/plugin.js
+          grep -q '^ \* @version 2026\.12\.26\.1$' plugins/qqmusic/plugin.js
+          grep -q "^const PLUGIN_VERSION = '2026\.12\.26\.1';$" plugins/qqmusic/plugin.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugins/qqmusic/plugin.js README.md
+          git rm .github/workflows/bootstrap-qqmusic.yml
+          git commit -m "feat(qqmusic): cookie help/export, lyric retry logs and daily/FM playable ordering (2026.12.26.1)"
+          git push origin HEAD:main
+          sha256sum plugins/qqmusic/plugin.js README.md
