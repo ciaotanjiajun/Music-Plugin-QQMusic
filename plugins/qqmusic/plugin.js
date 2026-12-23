@@ -3,17 +3,17 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.25
+ * @version 2026.12.26.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
- * @capabilities search,track,stream,lyric,recommend,recommend.public,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js
  */
 'use strict';
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.25';
+const PLUGIN_VERSION = '2026.12.26.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -23,6 +23,7 @@ const CAPABILITIES = [
   'lyric',
   'recommend',
   'recommend.public',
+  'recommend.daily',
   'fm',
   'playlist',
   'artist',
@@ -400,13 +401,29 @@ function uinFromJar(jar) {
     if (!jar || !jar[k]) continue;
     let s = String(jar[k]).trim();
     if (/^o\d+$/i.test(s)) s = s.slice(1);
-    s = s.replace(/\D/g, '');
+    s = s.replace(/\D/g, '').replace(/^0+/, '');
+    if (s) return s;
+  }
+  return '';
+}
+function loginKeyFromJar(jar) {
+  return toStr(jar && (jar.qm_keyst || jar.qqmusic_key));
+}
+function loginUinFromJar(jar) {
+  // 登录校验只接受 QQ 号字段；兼容 uin、qqmusic_uin 与 p_uin。
+  const names = ['uin', 'qqmusic_uin', 'p_uin'];
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i];
+    if (!jar || !jar[k]) continue;
+    let s = String(jar[k]).trim();
+    if (/^o\d+$/i.test(s)) s = s.slice(1);
+    s = s.replace(/\D/g, '').replace(/^0+/, '');
     if (s) return s;
   }
   return '';
 }
 function hasLoginCookie() {
-  return !!authKeyFromJar(cookieJar);
+  return !!(loginKeyFromJar(cookieJar) && loginUinFromJar(cookieJar));
 }
 function cookieHeaderFromJar(jar) {
   const parts = [];
@@ -489,6 +506,19 @@ function responseText(resp) {
   }
   if (resp.text !== undefined && resp.text !== null) return String(resp.text);
   return '';
+}
+function responseStatus(resp) {
+  return toInt(resp && (resp.status !== undefined ? resp.status : resp.statusCode), 0);
+}
+function responseLength(resp) {
+  if (!resp) return 0;
+  if (typeof resp.body === 'string') return resp.body.length;
+  if (resp.body && typeof resp.body === 'object') {
+    try { return JSON.stringify(resp.body).length; } catch (_) { return 0; }
+  }
+  if (resp.body !== undefined && resp.body !== null) return String(resp.body).length;
+  if (resp.text !== undefined && resp.text !== null) return String(resp.text).length;
+  return 0;
 }
 function parseJsonResponse(resp, what) {
   const status = toInt(resp && (resp.status !== undefined ? resp.status : resp.statusCode), 0);
@@ -679,6 +709,16 @@ function songFromTrack(raw) {
   if (tags.length) song.tags = tags;
   if (id > 0) cacheTrack(t);
   return song;
+}
+function sortPlayableFirst(songs) {
+  const free = [];
+  const vip = [];
+  for (let i = 0; i < songs.length; i++) {
+    const s = songs[i];
+    if (s.tags && s.tags.indexOf('vip') >= 0) vip.push(s);
+    else free.push(s);
+  }
+  return free.concat(vip);
 }
 function playlistFromHotTag(raw) {
   const m = asMap(raw);
@@ -1119,9 +1159,10 @@ async function streamResolve(params) {
 // 歌词（行级 + 翻译；yrc/ytlrc/yromalrc 恒为空串，由宿主回退线性进度）
 // ---------------------------------------------------------------------------
 
-async function fetchLyricOncePrimary(mid, id) {
+async function fetchLyricPrimaryOnce(mid, id, noCookie) {
+  const anonymous = noCookie === true;
   const payload = {
-    comm: makeComm(),
+    comm: makeComm({}, anonymous ? '0' : undefined),
     lyric: {
       module: 'music.musichallSong.PlayLyricInfo',
       method: 'GetPlayLyricInfo',
@@ -1136,24 +1177,149 @@ async function fetchLyricOncePrimary(mid, id) {
       },
     },
   };
-  const j = await musicu(payload, { what: '获取歌词' });
+  const headers = buildHeaders({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Origin': 'https://y.qq.com',
+  }, anonymous ? '' : undefined);
+  if (anonymous) delete headers.Cookie;
+  let resp;
+  try {
+    resp = await requestWithRetry({
+      url: MUSICU_URL,
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    return { ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+  }
+  const http = responseStatus(resp);
+  const respLen = responseLength(resp);
+  if (http !== 200) {
+    return { ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'), lrc: '', translated: '', romaji: '' };
+  }
+  let j;
+  try {
+    j = parseJsonResponse(resp, '获取歌词');
+  } catch (e) {
+    return { ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+  }
   const mod = asMap(j.lyric || j.req_0);
   const code = toInt(mod.code, 0);
-  if (code !== 0) return { ok: false, code: code, msg: moduleMessage(mod, '错误码 ' + code) };
+  if (code !== 0) {
+    return { ok: false, kind: 'code', http: http, respLen: respLen, code: code, msg: moduleMessage(mod, '错误码 ' + code), error: '', lrc: '', translated: '', romaji: '' };
+  }
   const d = asMap(mod.data);
+  const lrc = decodeLyricField(d.lyric);
+  const translated = decodeOptionalTextField(d.trans);
+  const romaji = decodeOptionalTextField(d.roma);
   return {
     ok: true,
-    lrc: decodeLyricField(d.lyric),
-    translated: decodeOptionalTextField(d.trans),
-    romaji: decodeOptionalTextField(d.roma),
+    kind: lrc ? 'ok' : 'empty',
+    http: http,
+    respLen: respLen,
+    code: 0,
+    msg: '',
+    error: '',
+    lrc: lrc,
+    translated: translated,
+    romaji: romaji,
   };
+}
+
+async function fetchLyricFallbackOnce(mid, id) {
+  const url = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?' + buildQuery({
+    songmid: mid,
+    format: 'json',
+    nobase64: 1,
+    g_tk: 5381,
+  });
+  let resp;
+  try {
+    // 备用接口不携带 Cookie，避免主站登录态失效/风控时一起被拒绝。
+    resp = await requestWithRetry({
+      url: url,
+      method: 'GET',
+      headers: buildHeaders({ Referer: 'https://y.qq.com/lyric/' + encodeURIComponent(mid) + '.html' }, ''),
+    });
+  } catch (e) {
+    return { ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+  }
+  const http = responseStatus(resp);
+  const respLen = responseLength(resp);
+  if (http !== 200) {
+    return { ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'), lrc: '', translated: '', romaji: '' };
+  }
+  let j;
+  try {
+    j = parseJsonResponse(resp, '备用歌词接口');
+  } catch (e) {
+    return { ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+  }
+  const code = toInt(j.code, 0);
+  if (code !== 0) {
+    return {
+      ok: false,
+      kind: 'code',
+      http: http,
+      respLen: respLen,
+      code: code,
+      msg: toStr(j.msg || j.message) || ('错误码 ' + code),
+      error: '',
+      lrc: '',
+      translated: '',
+      romaji: '',
+    };
+  }
+  const lrc = decodeLyricField(j.lyric);
+  const translated = decodeOptionalTextField(j.trans || j.translated);
+  const romaji = decodeOptionalTextField(j.roma || j.romalrc);
+  return {
+    ok: true,
+    kind: lrc ? 'ok' : 'empty',
+    http: http,
+    respLen: respLen,
+    code: 0,
+    msg: '',
+    error: '',
+    lrc: lrc,
+    translated: translated,
+    romaji: romaji,
+  };
+}
+
+function logLyricAttempt(tag, id, mid, attempt, r) {
+  const head = tag + ' id=' + id + ' mid=' + (mid || '-');
+  const tail = attempt ? ' attempt=' + attempt : '';
+  if (r.kind === 'request_failed') {
+    hostLog(head + ' status=request_failed http=' + r.http + ' respLen=' + r.respLen + ' error=' + r.error + tail);
+    return;
+  }
+  if (r.kind === 'http_error') {
+    hostLog(head + ' status=http_error http=' + r.http + ' respLen=' + r.respLen + ' error=' + r.error + tail);
+    return;
+  }
+  if (r.kind === 'parse_failed') {
+    hostLog(head + ' status=parse_failed http=' + r.http + ' respLen=' + r.respLen + ' error=' + r.error + tail);
+    return;
+  }
+  if (r.kind === 'code') {
+    hostLog(head + ' status=code code=' + r.code + ' http=' + r.http + ' respLen=' + r.respLen + ' msg=' + (r.msg || '') + tail);
+    return;
+  }
+  if (r.kind === 'empty') {
+    hostLog(head + ' status=empty code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=0 transLen=' + (r.translated || '').length + tail);
+    return;
+  }
+  hostLog(head + ' status=ok code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=' + r.lrc.length +
+    ' transLen=' + r.translated.length + ' romaLen=' + r.romaji.length + tail);
 }
 
 async function lyricGet(params) {
   const p = asMap(params);
   const id = toInt(p.id, 0);
   if (id <= 0) throw new Error('歌曲 ID 无效');
-  hostLog('lyric.get id=' + id + ' withRomaji=' + (p.withRomaji === true) + ' logged=' + hasLoginCookie() + ' uin=' + (currentUin() || '-'));
+  hostLog('lyric.get id=' + id + ' withRomaji=' + (p.withRomaji === true) + ' logged=' + hasLoginCookie());
 
   let raw = null;
   let trackErr = '';
@@ -1201,67 +1367,89 @@ async function lyricGet(params) {
   let translated = '';
   let romaji = '';
   let responded = false;
-  let lastErr = null;
   let primaryCode = null;
   let primaryMsg = '';
   let primaryState = 'skipped';
   let fallbackCode = null;
   let fallbackMsg = '';
   let fallbackState = 'skipped';
+  let lastErrText = '';
+  let hadHardFailure = false;
 
-  try {
-    const primary = await fetchLyricOncePrimary(mid, id);
-    if (primary.ok) {
+  function applyLyric(r) {
+    lrc = r.lrc || '';
+    if (r.translated) translated = r.translated;
+    if (r.romaji) romaji = r.romaji;
+  }
+
+  if (mid) {
+    const pr = await fetchLyricPrimaryOnce(mid, id, false);
+    logLyricAttempt('lyric.primary', id, mid, hasLoginCookie() ? 'cookie' : 'anonymous', pr);
+    if (pr.ok) {
       responded = true;
-      primaryState = 'ok';
-      lrc = primary.lrc || '';
-      translated = primary.translated || '';
-      romaji = primary.romaji || '';
-      hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=ok lrcLen=' + lrc.length + ' transLen=' + translated.length + ' romaLen=' + romaji.length);
+      if (pr.lrc) {
+        applyLyric(pr);
+        primaryState = 'ok';
+      } else {
+        primaryState = 'empty';
+      }
     } else {
-      primaryCode = primary.code;
-      primaryMsg = primary.msg || '';
-      primaryState = 'code=' + primary.code;
-      hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=code code=' + primary.code + ' msg=' + primaryMsg);
+      hadHardFailure = true;
+      primaryState = pr.kind === 'code' ? ('code=' + pr.code) : pr.kind;
+      if (pr.code !== null) {
+        primaryCode = pr.code;
+        primaryMsg = pr.msg || '';
+      } else {
+        lastErrText = pr.error || '';
+      }
     }
-  } catch (e) {
-    lastErr = e;
-    primaryState = 'error';
-    hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=error error=' + msgOf(e));
+    // 已登录且主接口未拿到歌词时，先换无 Cookie 请求重试一次，避免失效登录态连坐。
+    if (!lrc && hasLoginCookie()) {
+      const pr2 = await fetchLyricPrimaryOnce(mid, id, true);
+      logLyricAttempt('lyric.primary.retry', id, mid, 'no_cookie', pr2);
+      if (pr2.ok) {
+        responded = true;
+        if (pr2.lrc) {
+          applyLyric(pr2);
+          primaryState = 'ok_after_retry';
+        } else if (primaryState !== 'ok') {
+          primaryState = 'empty_after_retry';
+        }
+      } else {
+        hadHardFailure = true;
+        if (pr2.code !== null) {
+          if (primaryCode === null) primaryCode = pr2.code;
+          if (!primaryMsg) primaryMsg = pr2.msg || '';
+        } else {
+          lastErrText = pr2.error || lastErrText;
+        }
+        if (primaryState === 'skipped') primaryState = pr2.kind === 'code' ? ('code=' + pr2.code) : pr2.kind;
+      }
+    }
+  } else {
+    hostLog('lyric.primary id=' + id + ' skipped: mid missing');
   }
 
   if (!lrc && mid) {
-    try {
-      const url = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?' + buildQuery({
-        songmid: mid,
-        format: 'json',
-        nobase64: 1,
-        g_tk: 5381,
-      });
-      // 备用接口不携带 Cookie，避免主站登录态失效/风控时一起被拒绝。
-      const j = await httpGetJson(url, {
-        headers: { Referer: 'https://y.qq.com/lyric/' + encodeURIComponent(mid) + '.html' },
-        what: '备用歌词接口',
-        cookieHeader: '',
-      });
-      const code = toInt(j.code, 0);
-      if (code === 0) {
-        responded = true;
+    const fr = await fetchLyricFallbackOnce(mid, id);
+    logLyricAttempt('lyric.fallback', id, mid, '', fr);
+    if (fr.ok) {
+      responded = true;
+      if (fr.lrc) {
+        applyLyric(fr);
         fallbackState = 'ok';
-        lrc = decodeLyricField(j.lyric);
-        if (!translated) translated = decodeOptionalTextField(j.trans || j.translated);
-        if (!romaji) romaji = decodeOptionalTextField(j.roma || j.romalrc);
-        hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=ok lrcLen=' + lrc.length + ' transLen=' + translated.length);
       } else {
-        fallbackCode = code;
-        fallbackMsg = toStr(j.msg || j.message) || ('错误码 ' + code);
-        fallbackState = 'code=' + code;
-        hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=code code=' + code + ' msg=' + fallbackMsg);
+        fallbackState = 'empty';
       }
-    } catch (e) {
-      lastErr = e;
-      fallbackState = 'error';
-      hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=error error=' + msgOf(e));
+    } else {
+      hadHardFailure = true;
+      fallbackState = fr.kind === 'code' ? ('code=' + fr.code) : fr.kind;
+      if (fr.code !== null) {
+        fallbackCode = fr.code;
+        fallbackMsg = fr.msg || '';
+      } else {
+        lastErrText = fr.error || lastErrText;
+      }
     }
   } else if (!lrc) {
     hostLog('lyric.fallback id=' + id + ' skipped: mid missing');
@@ -1269,18 +1457,16 @@ async function lyricGet(params) {
 
   let message = '';
   if (!lrc) {
-    const authBad = primaryCode === 1000 || primaryCode === -1000 || fallbackCode === 1000 || fallbackCode === -1000;
-    if (responded) {
-      message = authBad
-        ? '登录态异常，备用接口未返回歌词，请重新登录 QQ 音乐后重试'
-        : 'QQ 音乐暂无该歌曲歌词，可能为纯音乐或尚未收录';
+    const authBad = !responded && (primaryCode === 1000 || primaryCode === -1000 || fallbackCode === 1000 || fallbackCode === -1000);
+    if (responded && !hadHardFailure) {
+      message = 'QQ 音乐暂无该歌曲歌词，可能为纯音乐或尚未收录';
     } else if (!mid) {
       message = '未找到歌曲信息，无法获取歌词' + (trackErr ? '（' + trackErr + '）' : '，请稍后重试');
     } else if (authBad) {
       message = '登录态异常，备用歌词接口也未返回可用结果，请重新登录 QQ 音乐后重试';
     } else {
-      const detail = lastErr ? msgOf(lastErr) : (fallbackMsg || primaryMsg || '');
-      const risky = /HTTP\s*[45]|风控|验证|返回异常|Unexpected|JSON|parse|Failed|超时|timeout/i.test(detail);
+      const detail = lastErrText || fallbackMsg || primaryMsg || '';
+      const risky = /HTTP\s*[45]|风控|验证|返回异常|Unexpected|JSON|parse|Failed|超时|timeout|解析|无法解析/i.test(detail);
       if (risky) {
         message = '歌词接口访问受限或返回异常（可能触发风控），请稍后重试';
       } else if (detail) {
@@ -1293,7 +1479,7 @@ async function lyricGet(params) {
     }
   }
 
-  hostLog('lyric.result id=' + id + ' mid=' + (mid || '-') + ' source=' + (lrc ? 'ok' : (responded ? 'empty' : 'failed')) +
+  hostLog('lyric.result id=' + id + ' mid=' + (mid || '-') + ' source=' + (lrc ? 'ok' : (hadHardFailure ? 'failed' : (responded ? 'empty' : 'failed'))) +
     ' primary=' + primaryState + ' fallback=' + fallbackState + ' lrcLen=' + lrc.length +
     ' transLen=' + translated.length + ' message=' + message);
 
@@ -1650,7 +1836,7 @@ async function fetchDailyByFeed() {
     const s = songFromTrack(raw);
     if (s.id > 0 && !outSeen[s.id]) { outSeen[s.id] = true; songs.push(s); }
   }
-  return songs;
+  return sortPlayableFirst(songs);
 }
 
 async function fetchDailyByMacPlaylist() {
@@ -1672,8 +1858,8 @@ async function fetchDailyByMacPlaylist() {
   }
   if (!rid) return [];
   const detail = await playlistGetById(rid);
-  // 只取前 50 首，保持发现页加载轻量。
-  return detail.tracks.slice(0, 50);
+  // 只取前 50 首，保持发现页加载轻量；免费可播曲目优先。
+  return sortPlayableFirst(detail.tracks.slice(0, 50));
 }
 
 async function recommendDaily() {
@@ -2148,14 +2334,18 @@ async function fetchRadarSongs(page) {
   const data = asMap(mod.data);
   const raw = asList(data.VecSongs || data.vecSongs || data.songs);
   const songs = [];
+  const vipSongs = [];
   for (let i = 0; i < raw.length; i++) {
     const item = asMap(raw[i]);
     const track = asMap(item.Track || item.track || item);
     if (!Object.keys(track).length) continue;
     const s = songFromTrack(track);
-    if (s.id > 0) songs.push(s);
+    if (s.id > 0) {
+      if (s.tags && s.tags.indexOf('vip') >= 0) vipSongs.push(s);
+      else songs.push(s);
+    }
   }
-  return { ok: true, code: 0, songs: songs, hasMore: data.HasMore === true || toInt(data.HasMore, 0) === 1 };
+  return { ok: true, code: 0, songs: songs.concat(vipSongs), freeCount: songs.length, hasMore: data.HasMore === true || toInt(data.HasMore, 0) === 1 };
 }
 
 async function fetchRadioTracks() {
@@ -2181,7 +2371,7 @@ async function fetchRadioTracks() {
     const s = songFromTrack(track);
     if (s.id > 0) songs.push(s);
   }
-  return { ok: true, code: 0, songs: songs };
+  return { ok: true, code: 0, songs: sortPlayableFirst(songs) };
 }
 
 async function recommendFm() {
@@ -2211,9 +2401,14 @@ async function recommendFm() {
       if (!fmState.seen[String(s.id)]) fresh.push(s);
     }
     if (fresh.length) {
+      const hasFree = fresh.some(function (s) { return !(s.tags && s.tags.indexOf('vip') >= 0); });
+      if (!hasFree && attempt < 2) {
+        hostLog('fm radar page=' + page + ' returned=' + res.songs.length + ' fresh=' + fresh.length + ' free=0，继续翻页');
+        continue;
+      }
       for (let i = 0; i < fresh.length; i++) fmState.seen[String(fresh[i].id)] = true;
       fmState.count += fresh.length;
-      hostLog('fm radar page=' + page + ' returned=' + res.songs.length + ' fresh=' + fresh.length);
+      hostLog('fm radar page=' + page + ' returned=' + res.songs.length + ' fresh=' + fresh.length + ' free=' + res.freeCount);
       return fresh.slice(0, 30);
     }
     if (!res.hasMore && res.songs.length === 0) break;
@@ -2850,7 +3045,7 @@ async function authQrCreate() {
     const k = keys[i];
     if (now - toInt(qrSessions[k] && qrSessions[k].createdAt, 0) > WECHAT_QR_TTL_MS * 2) delete qrSessions[k];
   }
-  hostLog('qr.create ok key=' + key);
+  hostLog('qr.create ok ttl=' + Math.round(WECHAT_QR_TTL_MS / 1000));
   return {
     key: key,
     url: 'https://open.weixin.qq.com/connect/confirm?uuid=' + uuid,
@@ -2921,7 +3116,7 @@ async function authQrPoll(params) {
       what: '查询扫码状态',
     });
   } catch (e) {
-    hostLog('qr.poll network error key=' + key + ': ' + msgOf(e));
+    hostLog('qr.poll network error: ' + msgOf(e));
     return { status: 'waiting', message: '正在等待扫码结果，请稍后重试' };
   }
   const mCode = /wx_errcode\s*=\s*(\d+)/.exec(text);
@@ -2976,9 +3171,18 @@ function extractAccountFromLoginData(data, fallbackUin) {
 }
 
 async function fetchAccountByCookie(candidateJar) {
-  const key = authKeyFromJar(candidateJar);
-  const uin = uinFromJar(candidateJar);
-  if (!key) return { ok: false, invalid: true, message: 'Cookie 中缺少 qm_keyst 或 qqmusic_key' };
+  const key = loginKeyFromJar(candidateJar);
+  const uin = loginUinFromJar(candidateJar);
+  const hasUin = !!uin;
+  if (!key) {
+    hostLog('auth.verify req_0.code=- topCode=- missingUin=' + (hasUin ? 'false' : 'true') + ' keyPresent=false');
+    return { ok: false, invalid: false, message: 'Cookie 中缺少 qm_keyst 或 qqmusic_key，请粘贴完整 Cookie' };
+  }
+  if (!hasUin) {
+    // 缺 uin 时不发请求，避免被接口统一误判成「凭证过期」。
+    hostLog('auth.verify req_0.code=- topCode=- missingUin=true keyPresent=true');
+    return { ok: false, invalid: false, missingUin: true, message: 'Cookie 缺少 uin，请粘贴完整 Cookie，或填写 uin=QQ号; qm_keyst=完整值' };
+  }
   const cookieStr = cookieHeaderFromJar(candidateJar);
   const payload = {
     comm: {
@@ -2986,7 +3190,7 @@ async function fetchAccountByCookie(candidateJar) {
       cv: 14090008,
       v: 14090008,
       chid: '10003505',
-      qq: uin || null,
+      qq: uin,
       authst: key,
       tmeAppID: 'qqmusic',
       format: 'json',
@@ -3001,11 +3205,14 @@ async function fetchAccountByCookie(candidateJar) {
   try {
     j = await musicu(payload, { cookieHeader: cookieStr, what: '验证登录状态' });
   } catch (e) {
+    hostLog('auth.verify requestFailed missingUin=false error=' + msgOf(e));
     throw new Error('验证 QQ 音乐登录状态失败：' + msgOf(e));
   }
   const topCode = toInt(j.code, 0);
   const mod = asMap(j.req_0);
+  const req0CodeRaw = mod.code !== undefined && mod.code !== null ? String(mod.code) : '-';
   const code = toInt(mod.code, topCode);
+  hostLog('auth.verify req_0.code=' + req0CodeRaw + ' topCode=' + topCode + ' missingUin=false');
   let data = asMap(mod.data);
   if (!toStr(data.uin) && !toStr(data.qq) && !toStr(data.nick || data.nickname) && Object.keys(asMap(data.userInfo)).length) {
     data = asMap(data.userInfo);
@@ -3016,8 +3223,12 @@ async function fetchAccountByCookie(candidateJar) {
   if (code === 1000 || code === 1001 || code === 80050 || code === 80000) {
     return { ok: false, invalid: true, message: 'Cookie 无效或已过期，请重新复制' };
   }
-  if (code !== 0 || !Object.keys(data).length) {
-    return { ok: false, invalid: true, message: 'Cookie 无效或已过期，请重新复制' };
+  if (code !== 0) {
+    const detail = moduleMessage(mod, '') || toStr(j.msg || j.message) || ('错误码 ' + code);
+    return { ok: false, invalid: false, message: '验证登录状态失败：' + detail };
+  }
+  if (!Object.keys(data).length) {
+    return { ok: false, invalid: false, message: '登录接口未返回账号信息，请稍后重试' };
   }
   const acc = extractAccountFromLoginData(data, uin);
   return { ok: true, account: acc };
@@ -3050,34 +3261,65 @@ async function authAccount() {
   throw new Error('验证 QQ 音乐登录状态失败：' + (r.message || '请稍后重试'));
 }
 
+function authCookieHelp() {
+  return {
+    mode: 'multi',
+    type: 'multi',
+    summary: '需要整串 Cookie · 必须包含 uin 和 qm_keyst',
+    steps: [
+      '登录 y.qq.com',
+      'F12',
+      '网络 / Network',
+      '刷新页面',
+      '点「文档 / Doc」请求',
+      '标头 / Headers',
+      '请求标头 / Request Headers',
+      '复制 / Copy Cookie 的整串值',
+    ],
+    placeholder: '整串 Cookie，包含 uin 和 qm_keyst',
+  };
+}
+
+function authCookieExport() {
+  if (!hasLoginCookie()) throw new Error('当前未登录，无法导出 Cookie');
+  const cookie = cookieHeaderFromJar(cookieJar);
+  if (!cookie) throw new Error('当前未登录，无法导出 Cookie');
+  hostLog('cookie.export ok');
+  return { cookie: cookie };
+}
+
 async function loginWithCookie(raw) {
   const text = toStr(raw);
-  if (!text) throw new Error('请填写 Cookie（可粘贴完整 Cookie 或 qm_keyst 字段值）');
+  if (!text) throw new Error('请填写 Cookie，可粘贴完整 Cookie 或填写 uin=QQ号; qm_keyst=完整值');
   const candidateJar = parseCookieText(text);
-  const key = authKeyFromJar(candidateJar);
+  const key = loginKeyFromJar(candidateJar);
+  const uin = loginUinFromJar(candidateJar);
+  hostLog('auth.login.cookie uinPresent=' + (uin ? 'true' : 'false') + ' keyPresent=' + (key ? 'true' : 'false'));
   if (!key) {
-    throw new Error('Cookie 中缺少 qm_keyst 或 qqmusic_key，请先在 y.qq.com 登录后复制完整 Cookie');
+    throw new Error('Cookie 中缺少 qm_keyst 或 qqmusic_key，请粘贴完整 Cookie，或填写 uin=QQ号; qm_keyst=完整值');
   }
-  let r;
-  try {
-    r = await fetchAccountByCookie(candidateJar);
-  } catch (e) {
-    throw e;
+  if (!uin) {
+    throw new Error('Cookie 缺少 uin，请粘贴完整 Cookie，或填写 uin=QQ号; qm_keyst=完整值\n可用路径：网络 / Network → 文档 / Doc → 标头 / Headers → 请求标头 / Request Headers → 复制 / Copy Cookie 整串值');
   }
+  const r = await fetchAccountByCookie(candidateJar);
   if (!r.ok) {
+    if (r.missingUin) {
+      throw new Error('Cookie 缺少 uin，请粘贴完整 Cookie，或填写 uin=QQ号; qm_keyst=完整值\n可用路径：网络 / Network → 文档 / Doc → 标头 / Headers → 请求标头 / Request Headers → 复制 / Copy Cookie 整串值');
+    }
     throw new Error(r.message || 'Cookie 无效或已过期，未验证到 QQ 音乐账号信息，请重新复制');
   }
   // 校验通过后才替换并落盘，绝不把无效凭证写进 state.json。
   cookieJar = candidateJar;
   account = normalizeAccount(r.account);
   saveState();
-  hostLog('login verified for uid=' + account.userId);
+  hostLog('login verified');
   return account;
 }
 
 async function logoutAccount() {
   cookieJar = {};
   account = null;
+  qrSessions = {};
   delete state[STATE_COOKIE_KEY];
   delete state[STATE_ACCOUNT_KEY];
   saveState();
@@ -3183,6 +3425,10 @@ async function dispatch(method, params) {
       return { hasSession: hasLoginCookie(), loggedIn: hasLoginCookie() };
     case 'auth.account':
       return await authAccount();
+    case 'auth.cookie.help':
+      return authCookieHelp();
+    case 'auth.cookie.export':
+      return authCookieExport();
     case 'auth.login.cookie':
       return { ok: true, account: await loginWithCookie(toStr(p.raw || p.cookie)) };
     case 'auth.logout':
