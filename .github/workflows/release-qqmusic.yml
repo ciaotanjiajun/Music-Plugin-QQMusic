@@ -1,0 +1,43 @@
+name: Bootstrap plugin files
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release-qqmusic.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download prepared plugin files and verify checksum
+        shell: bash
+        env:
+          PLUGIN_URL: https://aka.doubaocdn.com/s/YZ8wF7PDFq
+          README_URL: https://aka.doubaocdn.com/s/aww084wURD
+          PLUGIN_SHA256: 2ebed2938927d87a0ef75ff45d33a29c03c2d9a38a93e67a68420f6ece8c9a5d
+        run: |
+          set -euo pipefail
+          mkdir -p plugins/qqmusic
+          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$PLUGIN_URL" -o plugins/qqmusic/plugin.js
+          curl --fail --location --retry 3 --retry-delay 2 --silent --show-error "$README_URL" -o README.md
+          echo "${PLUGIN_SHA256}  plugins/qqmusic/plugin.js" | sha256sum -c -
+          sha256sum plugins/qqmusic/plugin.js README.md
+
+      - name: Commit prepared files
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add plugins/qqmusic/plugin.js README.md
+          if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+          git commit -m "feat(qqmusic): add QQ Music plugin and README"
+          git push origin HEAD:main
