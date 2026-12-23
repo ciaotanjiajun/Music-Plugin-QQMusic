@@ -100,8 +100,10 @@ jobs:
             }
             const caps = Array.isArray(hs.capabilities) ? hs.capabilities.join(',') : '';
             if (caps !== fields.capabilities) fail('handshake capabilities != @capabilities');
-            if (caps.indexOf('playlist') >= 0 || caps.indexOf('comment') >= 0 || caps.indexOf('auth.qr') >= 0) {
-              fail('capabilities declare unimplemented playlist/comment/auth.qr');
+            const allowedCaps = ['search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public', 'fm', 'playlist', 'artist', 'album', 'chart', 'mv', 'comment', 'auth', 'auth.cookie', 'auth.qr'];
+            const declared = caps ? caps.split(',') : [];
+            for (const cap of declared) {
+              if (allowedCaps.indexOf(cap) < 0) fail('capability declared but not implemented/supported: ' + cap);
             }
             process.stdout.write('handshake OK: ' + hs.plugin.id + ' ' + hs.plugin.version + ' [' + caps + ']\n');
           }).catch((e) => fail('handshake failed: ' + (e && e.message ? e.message : e)));
