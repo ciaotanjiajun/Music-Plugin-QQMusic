@@ -3,17 +3,17 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.24
+ * @version 2026.12.25.1
  * @author ciaotanjiajun
- * @description QQ音乐 | 搜索、曲目详情、播放取流、歌词、歌单、榜单、每日推荐、歌手、专辑、只读评论与 Cookie 账号
- * @capabilities search,track,stream,lyric,recommend,recommend.public,artist,album,chart,auth,auth.cookie
+ * @description QQ音乐在线源
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js
  */
 'use strict';
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.24';
+const PLUGIN_VERSION = '2026.12.25.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -23,11 +23,16 @@ const CAPABILITIES = [
   'lyric',
   'recommend',
   'recommend.public',
+  'fm',
+  'playlist',
   'artist',
   'album',
   'chart',
+  'mv',
+  'comment',
   'auth',
   'auth.cookie',
+  'auth.qr',
 ];
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -62,10 +67,18 @@ const COOKIE_KEEP = [
   'psrf_qqaccess_token',
   'psrf_qqrefresh_token',
   'psrf_musickey_createtime',
+  'psrf_access_token_expiresAt',
+  'tmeLoginType',
+  'wxopenid',
+  'wxunionid',
 ];
 const AUTH_KEY_NAMES = ['qm_keyst', 'qqmusic_key', 'musickey', 'wxskey'];
 const UIN_COOKIE_NAMES = ['uin', 'qqmusic_uin', 'wxuin', 'luin', 'p_uin'];
 const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const WECHAT_APP_ID = 'wx48db31d50e334801';
+const WECHAT_QR_CONNECT_URL = 'https://open.weixin.qq.com/connect/qrconnect';
+const WECHAT_QR_POLL_URL = 'https://lp.open.weixin.qq.com/connect/l/qrconnect';
+const WECHAT_QR_TTL_MS = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -287,6 +300,9 @@ let state = {};
 let cookieJar = {};
 let account = null;
 let trackCache = {};
+let mvVidCache = {};
+let fmState = { page: 1, seen: {}, count: 0 };
+let qrSessions = {};
 
 function hostLog(msg) {
   try { musicHost.log('[qq] ' + msg); } catch (_) {}
@@ -528,6 +544,44 @@ function makeComm(extra, uinOverride) {
   }
   return comm;
 }
+function hash33(str, seed) {
+  const s = toStr(str);
+  let hash = seed === undefined ? 5381 : seed;
+  for (let i = 0; i < s.length; i++) {
+    hash += (hash << 5) + s.charCodeAt(i);
+  }
+  return hash & 2147483647;
+}
+function webAuthGtk() {
+  const key = authKeyFromJar(cookieJar) || toStr(cookieJar.p_skey || cookieJar.skey);
+  return key ? hash33(key, 5381) : 5381;
+}
+function makeWebComm(extra) {
+  const gtk = webAuthGtk();
+  const comm = {
+    ct: 24,
+    cv: 4747474,
+    format: 'json',
+    inCharset: 'utf-8',
+    outCharset: 'utf-8',
+    notice: 0,
+    platform: 'yqq.json',
+    needNewCode: 1,
+    uin: currentUin() || '0',
+    g_tk: gtk,
+    g_tk_new_20200303: gtk,
+  };
+  if (extra) {
+    const keys = Object.keys(extra);
+    for (let i = 0; i < keys.length; i++) comm[keys[i]] = extra[keys[i]];
+  }
+  return comm;
+}
+function requireLoginCookie(what) {
+  if (!hasLoginCookie()) {
+    throw new Error((what ? what + '：' : '') + '请先登录 QQ 音乐账号');
+  }
+}
 async function musicu(payload, opts) {
   const o = asMap(opts);
   const headers = buildHeaders({
@@ -559,6 +613,10 @@ function moduleMessage(mod, fallback) {
 function cacheTrack(raw) {
   const t = asMap(raw);
   const id = toInt(t.id !== undefined ? t.id : (t.songid !== undefined ? t.songid : t.songId), 0);
+  const mv = asMap(t.mv);
+  const mvId = toInt(mv.id !== undefined ? mv.id : (t.mvid !== undefined ? t.mvid : t.mvId), 0);
+  const mvVid = toStr(mv.vid || t.mv_vid || t.mvVid);
+  if (mvId > 0 && mvVid) mvVidCache[mvId] = mvVid;
   if (id <= 0) return;
   const keys = Object.keys(trackCache);
   const hasMedia = !!(t.file && toStr(asMap(t.file).media_mid));
@@ -1068,7 +1126,7 @@ async function fetchLyricOncePrimary(mid, id) {
       module: 'music.musichallSong.PlayLyricInfo',
       method: 'GetPlayLyricInfo',
       param: {
-        songMID: mid,
+        songMID: mid || '',
         songID: id,
         type: 0,
         qrc: 0,
@@ -1095,29 +1153,84 @@ async function lyricGet(params) {
   const p = asMap(params);
   const id = toInt(p.id, 0);
   if (id <= 0) throw new Error('歌曲 ID 无效');
-  const raw = await getTrackRaw(id);
-  const mid = toStr(raw.mid || raw.songmid || raw.songMid);
-  if (!mid) throw new Error('未找到歌曲信息，无法获取歌词');
+  hostLog('lyric.get id=' + id + ' withRomaji=' + (p.withRomaji === true) + ' logged=' + hasLoginCookie() + ' uin=' + (currentUin() || '-'));
+
+  let raw = null;
+  let trackErr = '';
+  try {
+    raw = await getTrackRaw(id);
+  } catch (e) {
+    trackErr = msgOf(e);
+    hostLog('lyric.track id=' + id + ' getTrackRaw failed: ' + trackErr);
+  }
+  let mid = raw ? toStr(raw.mid || raw.songmid || raw.songMid) : '';
+  if (!mid) {
+    hostLog('lyric.track id=' + id + ' mid missing, refetch detail');
+    try {
+      const detail = await fetchSongDetailFallback(id);
+      if (detail) {
+        raw = detail;
+        cacheTrack(detail);
+        mid = toStr(detail.mid || detail.songmid || detail.songMid);
+        hostLog('lyric.track id=' + id + ' detail fallback mid=' + (mid || '<empty>'));
+      } else {
+        hostLog('lyric.track id=' + id + ' detail fallback empty');
+      }
+    } catch (e) {
+      hostLog('lyric.track id=' + id + ' detail fallback failed: ' + msgOf(e));
+    }
+  }
+  if (!mid) {
+    try {
+      const map = await fetchFullRawByIds([id]);
+      const detail = asMap(map[id]);
+      if (Object.keys(detail).length) {
+        raw = detail;
+        mid = toStr(detail.mid || detail.songmid || detail.songMid);
+        hostLog('lyric.track id=' + id + ' batch fallback mid=' + (mid || '<empty>'));
+      } else {
+        hostLog('lyric.track id=' + id + ' batch fallback empty');
+      }
+    } catch (e) {
+      hostLog('lyric.track id=' + id + ' batch fallback failed: ' + msgOf(e));
+    }
+  }
+  hostLog('lyric.track id=' + id + ' mid=' + (mid || '<empty>') + ' hasRaw=' + (!!raw));
+
   let lrc = '';
   let translated = '';
   let romaji = '';
   let responded = false;
   let lastErr = null;
+  let primaryCode = null;
+  let primaryMsg = '';
+  let primaryState = 'skipped';
+  let fallbackCode = null;
+  let fallbackMsg = '';
+  let fallbackState = 'skipped';
+
   try {
     const primary = await fetchLyricOncePrimary(mid, id);
     if (primary.ok) {
       responded = true;
+      primaryState = 'ok';
       lrc = primary.lrc || '';
       translated = primary.translated || '';
       romaji = primary.romaji || '';
+      hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=ok lrcLen=' + lrc.length + ' transLen=' + translated.length + ' romaLen=' + romaji.length);
     } else {
-      hostLog('primary lyric code=' + primary.code);
+      primaryCode = primary.code;
+      primaryMsg = primary.msg || '';
+      primaryState = 'code=' + primary.code;
+      hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=code code=' + primary.code + ' msg=' + primaryMsg);
     }
   } catch (e) {
     lastErr = e;
-    hostLog('primary lyric failed: ' + msgOf(e));
+    primaryState = 'error';
+    hostLog('lyric.primary id=' + id + ' mid=' + (mid || '-') + ' status=error error=' + msgOf(e));
   }
-  if (!lrc) {
+
+  if (!lrc && mid) {
     try {
       const url = 'https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?' + buildQuery({
         songmid: mid,
@@ -1125,23 +1238,65 @@ async function lyricGet(params) {
         nobase64: 1,
         g_tk: 5381,
       });
-      const j = await httpGetJson(url, { what: '获取歌词' });
-      if (toInt(j.code, 0) === 0) {
+      // 备用接口不携带 Cookie，避免主站登录态失效/风控时一起被拒绝。
+      const j = await httpGetJson(url, {
+        headers: { Referer: 'https://y.qq.com/lyric/' + encodeURIComponent(mid) + '.html' },
+        what: '备用歌词接口',
+        cookieHeader: '',
+      });
+      const code = toInt(j.code, 0);
+      if (code === 0) {
         responded = true;
+        fallbackState = 'ok';
         lrc = decodeLyricField(j.lyric);
         if (!translated) translated = decodeOptionalTextField(j.trans || j.translated);
         if (!romaji) romaji = decodeOptionalTextField(j.roma || j.romalrc);
+        hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=ok lrcLen=' + lrc.length + ' transLen=' + translated.length);
       } else {
-        hostLog('fallback lyric code=' + toInt(j.code, -1));
+        fallbackCode = code;
+        fallbackMsg = toStr(j.msg || j.message) || ('错误码 ' + code);
+        fallbackState = 'code=' + code;
+        hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=code code=' + code + ' msg=' + fallbackMsg);
       }
     } catch (e) {
       lastErr = e;
-      hostLog('fallback lyric failed: ' + msgOf(e));
+      fallbackState = 'error';
+      hostLog('lyric.fallback id=' + id + ' mid=' + mid + ' status=error error=' + msgOf(e));
+    }
+  } else if (!lrc) {
+    hostLog('lyric.fallback id=' + id + ' skipped: mid missing');
+  }
+
+  let message = '';
+  if (!lrc) {
+    const authBad = primaryCode === 1000 || primaryCode === -1000 || fallbackCode === 1000 || fallbackCode === -1000;
+    if (responded) {
+      message = authBad
+        ? '登录态异常，备用接口未返回歌词，请重新登录 QQ 音乐后重试'
+        : 'QQ 音乐暂无该歌曲歌词，可能为纯音乐或尚未收录';
+    } else if (!mid) {
+      message = '未找到歌曲信息，无法获取歌词' + (trackErr ? '（' + trackErr + '）' : '，请稍后重试');
+    } else if (authBad) {
+      message = '登录态异常，备用歌词接口也未返回可用结果，请重新登录 QQ 音乐后重试';
+    } else {
+      const detail = lastErr ? msgOf(lastErr) : (fallbackMsg || primaryMsg || '');
+      const risky = /HTTP\s*[45]|风控|验证|返回异常|Unexpected|JSON|parse|Failed|超时|timeout/i.test(detail);
+      if (risky) {
+        message = '歌词接口访问受限或返回异常（可能触发风控），请稍后重试';
+      } else if (detail) {
+        message = '获取歌词失败：' + detail;
+      } else if (primaryCode !== null || fallbackCode !== null) {
+        message = '歌词接口返回错误（主接口 ' + (primaryCode !== null ? primaryCode : '-') + '，备用接口 ' + (fallbackCode !== null ? fallbackCode : '-') + '），请稍后重试';
+      } else {
+        message = '获取歌词失败，请稍后重试';
+      }
     }
   }
-  if (!lrc && !responded) {
-    throw new Error('获取歌词失败：' + (lastErr ? msgOf(lastErr) : '请稍后重试'));
-  }
+
+  hostLog('lyric.result id=' + id + ' mid=' + (mid || '-') + ' source=' + (lrc ? 'ok' : (responded ? 'empty' : 'failed')) +
+    ' primary=' + primaryState + ' fallback=' + fallbackState + ' lrcLen=' + lrc.length +
+    ' transLen=' + translated.length + ' message=' + message);
+
   return {
     lrc: lrc,
     translated: lrc ? translated : '',
@@ -1149,7 +1304,7 @@ async function lyricGet(params) {
     yrc: '',
     ytlrc: '',
     yromalrc: '',
-    message: lrc ? '' : '暂无歌词',
+    message: message,
   };
 }
 
@@ -1157,7 +1312,7 @@ async function lyricGet(params) {
 // 歌单 / 热门歌单 / 推荐歌单
 // ---------------------------------------------------------------------------
 
-async function fetchDissPage(disstid, songBegin, songNum) {
+async function fetchDissPage(disstid, songBegin, songNum, dirId) {
   const payload = {
     comm: makeComm(),
     req_0: {
@@ -1165,7 +1320,7 @@ async function fetchDissPage(disstid, songBegin, songNum) {
       method: 'CgiGetDiss',
       param: {
         disstid: disstid,
-        dirid: 0,
+        dirid: toInt(dirId, 0),
         tag: true,
         song_begin: songBegin,
         song_num: songNum,
@@ -1898,6 +2053,904 @@ async function commentsGet(params) {
 }
 
 // ---------------------------------------------------------------------------
+// 评论写入（发表 / 删除）
+// ---------------------------------------------------------------------------
+
+async function commentsAdd(params) {
+  requireLoginCookie('发表评论');
+  const p = asMap(params);
+  const songId = toInt(p.id, 0);
+  const content = toStr(p.content);
+  if (songId <= 0) throw new Error('歌曲 ID 无效');
+  if (!content) throw new Error('评论内容不能为空');
+  if (content.length > 300) throw new Error('评论内容不能超过 300 字');
+  let mid = '';
+  try {
+    const raw = await getTrackRaw(songId);
+    mid = toStr(raw.mid || raw.songmid || raw.songMid);
+  } catch (e) {
+    hostLog('comments.add track detail failed id=' + songId + ': ' + msgOf(e));
+  }
+  const url = 'https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?' + buildQuery({
+    g_tk: webAuthGtk(),
+    loginUin: currentUin() || '0',
+    hostUin: 0,
+    format: 'json',
+    inCharset: 'utf8',
+    outCharset: 'utf-8',
+    notice: 0,
+    platform: 'yqq.json',
+    needNewCode: 0,
+    cid: 205360772,
+    cmd: 1,
+    reqtype: 2,
+    biztype: 1,
+    topid: mid || songId,
+    content: content,
+  });
+  const j = await httpGetJson(url, {
+    headers: { Referer: 'https://y.qq.com/n/ryqq/songDetail/' + songId },
+    what: '发表评论',
+  });
+  const code = toInt(j.code, 0);
+  if (code === 1000) throw new Error('发表评论失败：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error('发表评论失败：' + (toStr(j.msg || j.message) || ('错误码 ' + code)));
+  hostLog('comments.add id=' + songId + ' ok');
+  return { ok: true };
+}
+
+async function commentsDelete(params) {
+  requireLoginCookie('删除评论');
+  const p = asMap(params);
+  const commentId = toStr(p.commentId !== undefined ? p.commentId : (p.comment_id !== undefined ? p.comment_id : p.id));
+  if (!commentId) throw new Error('缺少评论 ID');
+  const url = 'https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg?' + buildQuery({
+    g_tk: webAuthGtk(),
+    loginUin: currentUin() || '0',
+    hostUin: 0,
+    format: 'json',
+    inCharset: 'utf8',
+    outCharset: 'utf-8',
+    notice: 0,
+    platform: 'yqq.json',
+    needNewCode: 0,
+    cid: 205360772,
+    cmd: 3,
+    reqtype: 2,
+    biztype: 1,
+    commentid: commentId,
+  });
+  const j = await httpGetJson(url, { what: '删除评论' });
+  const code = toInt(j.code, 0);
+  if (code === 1000) throw new Error('删除评论失败：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error('删除评论失败：' + (toStr(j.msg || j.message) || ('错误码 ' + code)));
+  hostLog('comments.delete commentId=' + commentId + ' ok');
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// 私人 FM / 不喜欢
+// ---------------------------------------------------------------------------
+
+async function fetchRadarSongs(page) {
+  const payload = {
+    comm: makeComm(),
+    req_0: {
+      module: 'music.recommend.TrackRelationServer',
+      method: 'GetRadarSong',
+      param: { Page: page, ReqType: 0, FavSongs: [], EntranceSongs: [] },
+    },
+  };
+  const j = await musicu(payload, { what: '获取私人 FM' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, 0);
+  if (code !== 0) return { ok: false, code: code, msg: moduleMessage(mod, '错误码 ' + code), songs: [] };
+  const data = asMap(mod.data);
+  const raw = asList(data.VecSongs || data.vecSongs || data.songs);
+  const songs = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = asMap(raw[i]);
+    const track = asMap(item.Track || item.track || item);
+    if (!Object.keys(track).length) continue;
+    const s = songFromTrack(track);
+    if (s.id > 0) songs.push(s);
+  }
+  return { ok: true, code: 0, songs: songs, hasMore: data.HasMore === true || toInt(data.HasMore, 0) === 1 };
+}
+
+async function fetchRadioTracks() {
+  const payload = {
+    comm: makeComm(),
+    req_0: {
+      module: 'music.radioProxy.MbTrackRadioSvr',
+      method: 'get_radio_track',
+      param: { id: 99, firstplay: 1, num: 15 },
+    },
+  };
+  const j = await musicu(payload, { what: '获取私人 FM' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, 0);
+  if (code !== 0) return { ok: false, code: code, msg: moduleMessage(mod, '错误码 ' + code), songs: [] };
+  const data = asMap(mod.data);
+  const raw = asList(data.tracks || data.Tracks || data.songs);
+  const songs = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = asMap(raw[i]);
+    const track = asMap(item.Track || item.track || item);
+    if (!Object.keys(track).length) continue;
+    const s = songFromTrack(track);
+    if (s.id > 0) songs.push(s);
+  }
+  return { ok: true, code: 0, songs: songs };
+}
+
+async function recommendFm() {
+  if (!fmState || typeof fmState !== 'object') fmState = { page: 1, seen: {}, count: 0 };
+  if (!fmState.seen) fmState.seen = {};
+  if (!toInt(fmState.page, 1)) fmState.page = 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const page = toInt(fmState.page, 1);
+    let res;
+    try {
+      res = await fetchRadarSongs(page);
+    } catch (e) {
+      lastErr = e;
+      hostLog('fm radar error page=' + page + ': ' + msgOf(e));
+      break;
+    }
+    if (!res.ok) {
+      lastErr = new Error(res.msg || ('错误码 ' + res.code));
+      hostLog('fm radar code=' + res.code + ' page=' + page + ' msg=' + (res.msg || ''));
+      break;
+    }
+    fmState.page = page + 1;
+    const fresh = [];
+    for (let i = 0; i < res.songs.length; i++) {
+      const s = res.songs[i];
+      if (!fmState.seen[String(s.id)]) fresh.push(s);
+    }
+    if (fresh.length) {
+      for (let i = 0; i < fresh.length; i++) fmState.seen[String(fresh[i].id)] = true;
+      fmState.count += fresh.length;
+      hostLog('fm radar page=' + page + ' returned=' + res.songs.length + ' fresh=' + fresh.length);
+      return fresh.slice(0, 30);
+    }
+    if (!res.hasMore && res.songs.length === 0) break;
+    if (page >= 50) {
+      fmState.page = 1;
+      fmState.seen = {};
+    }
+  }
+  if (hasLoginCookie()) {
+    try {
+      const radio = await fetchRadioTracks();
+      if (radio.ok && radio.songs.length) {
+        const fresh = [];
+        for (let i = 0; i < radio.songs.length; i++) {
+          const s = radio.songs[i];
+          if (!fmState.seen[String(s.id)]) {
+            fmState.seen[String(s.id)] = true;
+            fresh.push(s);
+          }
+        }
+        if (fresh.length) {
+          hostLog('fm radio fallback returned=' + fresh.length);
+          return fresh.slice(0, 30);
+        }
+      }
+    } catch (e) {
+      hostLog('fm radio fallback failed: ' + msgOf(e));
+    }
+  }
+  // 所有页都看过一遍后从头再来，避免列表耗尽。
+  fmState.page = 1;
+  fmState.seen = {};
+  const retry = await fetchRadarSongs(1);
+  if (retry.ok && retry.songs.length) {
+    fmState.page = 2;
+    for (let i = 0; i < retry.songs.length; i++) fmState.seen[String(retry.songs[i].id)] = true;
+    hostLog('fm radar cycle reset returned=' + retry.songs.length);
+    return retry.songs.slice(0, 30);
+  }
+  throw new Error('获取私人 FM 失败：' + (lastErr ? msgOf(lastErr) : '暂无可播放歌曲，请稍后重试'));
+}
+
+async function fmTrash(params) {
+  requireLoginCookie('不喜欢歌曲');
+  const p = asMap(params);
+  const id = toInt(p.id, 0);
+  if (id <= 0) throw new Error('歌曲 ID 无效');
+  let raw;
+  try {
+    raw = await getTrackRaw(id);
+  } catch (e) {
+    throw new Error('不喜欢失败：未找到歌曲信息（' + msgOf(e) + '）');
+  }
+  const mid = toStr(raw.mid || raw.songmid || raw.songMid);
+  if (!mid) throw new Error('不喜欢失败：歌曲缺少 mid');
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.feedback.FeedbackBlack',
+      method: 'AddDislike',
+      param: { Songs: [{ ID: mid }] },
+    },
+  };
+  const j = await musicu(payload, { what: '设置不喜欢' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, toInt(j.code, 0));
+  if (code === 1000) throw new Error('不喜欢失败：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error('不喜欢失败：' + (moduleMessage(mod) || ('错误码 ' + code)));
+  if (fmState && fmState.seen) fmState.seen[String(id)] = true;
+  hostLog('fm.trash id=' + id + ' ok');
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------------------
+// 歌单管理与收藏
+// ---------------------------------------------------------------------------
+
+function playlistFromCreatedDiss(raw) {
+  const m = asMap(raw);
+  const id = toInt(m.tid !== undefined ? m.tid : (m.dissid !== undefined ? m.dissid : m.disstid), 0);
+  const dirid = toInt(m.dirid !== undefined ? m.dirid : m.dirId, 0);
+  return {
+    id: id,
+    name: cleanText(toStr(m.diss_name || m.dissname || m.title, dirid === 201 ? '我喜欢' : '歌单')),
+    coverUrl: fixUrl(m.diss_cover || m.disslogo || m.logo || m.picurl),
+    trackCount: toInt(m.song_cnt !== undefined ? m.song_cnt : (m.songnum !== undefined ? m.songnum : m.song_count), 0),
+    creatorName: cleanText(toStr(m.nickname || m.creator_name || (account && account.nickname) || '')),
+    subscribed: false,
+  };
+}
+
+async function fetchCreatedDissList(uid) {
+  const uin = toStr(uid) || currentUin();
+  if (!uin) return [];
+  const url = 'https://c.y.qq.com/rsc/fcgi-bin/fcg_user_created_diss?' + buildQuery({
+    hostUin: 0,
+    hostuin: uin,
+    sin: 0,
+    size: 200,
+    g_tk: webAuthGtk(),
+    loginUin: currentUin() || 0,
+    format: 'json',
+    inCharset: 'utf8',
+    outCharset: 'utf-8',
+    notice: 0,
+    platform: 'yqq.json',
+    needNewCode: 0,
+  });
+  const j = await httpGetJson(url, {
+    headers: { Referer: 'https://y.qq.com/portal/profile.html' },
+    what: '获取用户歌单',
+  });
+  const code = toInt(j.code, 0);
+  if (code === 4000) return [];
+  if (code !== 0) throw new Error('获取用户歌单失败：' + (toStr(j.msg || j.message) || ('错误码 ' + code)));
+  return asList(asMap(j.data).disslist);
+}
+
+function playlistFromOwnedApiItem(raw) {
+  const m = asMap(raw);
+  const dirId = toInt(m.dirId !== undefined ? m.dirId : m.dirid, 0);
+  return {
+    id: toInt(m.tid !== undefined ? m.tid : m.dissid, 0),
+    name: cleanText(toStr(m.dirName || m.title || m.name || m.diss_name, dirId === 201 ? '我喜欢' : '歌单')),
+    coverUrl: fixUrl(m.picurl || m.picUrl || m.cover || m.diss_cover || m.logo),
+    trackCount: toInt(m.song_cnt !== undefined ? m.song_cnt : (m.songNum !== undefined ? m.songNum : (m.songnum !== undefined ? m.songnum : m.song_count)), 0),
+    creatorName: cleanText(toStr(m.nickname || m.creator || m.creatorName || (account && account.nickname) || '')),
+    subscribed: false,
+  };
+}
+
+async function playlistUser(params) {
+  const p = asMap(params);
+  const uid = toInt(p.uid, 0) || toInt(currentUin(), 0);
+  if (uid <= 0) return [];
+  const limit = clampInt(p.limit, 1, 200, 100);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  let rawList = null;
+  let useModern = false;
+  if (hasLoginCookie() && uid === toInt(currentUin(), 0)) {
+    try {
+      rawList = await fetchOwnedPlaylistsRaw();
+      useModern = true;
+    } catch (e) {
+      hostLog('playlist.user owned api failed, fallback old api: ' + msgOf(e));
+    }
+  }
+  if (!rawList) rawList = await fetchCreatedDissList(uid);
+  const out = [];
+  for (let i = 0; i < rawList.length; i++) {
+    const item = useModern ? playlistFromOwnedApiItem(rawList[i]) : playlistFromCreatedDiss(rawList[i]);
+    if (item.id > 0) out.push(item);
+  }
+  return out.slice(offset, offset + limit);
+}
+
+async function playlistLikedIds(params) {
+  const p = asMap(params);
+  const uid = toInt(p.uid, 0) || toInt(currentUin(), 0);
+  if (uid <= 0) return [];
+  if (!hasLoginCookie()) {
+    // 非本人无法读取私密「我喜欢」列表，返回空数组也不伪造数据。
+    return [];
+  }
+  let likedTid = 0;
+  try {
+    const owned = await fetchOwnedPlaylistsRaw();
+    for (let i = 0; i < owned.length; i++) {
+      const m = asMap(owned[i]);
+      const dirId = toInt(m.dirId !== undefined ? m.dirId : m.dirid, 0);
+      if (dirId === 201) {
+        likedTid = toInt(m.tid !== undefined ? m.tid : m.dissid, 0);
+        break;
+      }
+    }
+  } catch (e) {
+    hostLog('playlist.likedIds owned api failed: ' + msgOf(e));
+  }
+  if (likedTid <= 0) {
+    const rawList = await fetchCreatedDissList(uid);
+    for (let i = 0; i < rawList.length; i++) {
+      const m = asMap(rawList[i]);
+      const dirid = toInt(m.dirid !== undefined ? m.dirid : m.dirId, 0);
+      if (dirid === 201) {
+        likedTid = toInt(m.tid !== undefined ? m.tid : (m.dissid !== undefined ? m.dissid : m.disstid), 0);
+        break;
+      }
+    }
+  }
+  if (likedTid <= 0) return [];
+  const ids = [];
+  const seen = {};
+  let begin = 0;
+  for (let page = 0; page < 10; page++) {
+    const r = await fetchDissPage(likedTid, begin, 100, 201);
+    if (!r.ok) {
+      if (page === 0) throw new Error('获取我喜欢列表失败：' + (r.msg || ('错误码 ' + r.code)));
+      break;
+    }
+    const list = r.songlist;
+    if (!list.length) break;
+    for (let i = 0; i < list.length; i++) {
+      const s = songFromTrack(list[i]);
+      if (s.id > 0 && !seen[s.id]) {
+        seen[s.id] = true;
+        ids.push(s.id);
+      }
+    }
+    begin += list.length;
+    if (!r.hasmore && list.length < 100) break;
+    if (ids.length >= 1000) break;
+  }
+  return ids;
+}
+
+async function fetchOwnedPlaylistsRaw() {
+  requireLoginCookie('管理歌单');
+  const uin = currentUin();
+  if (!uin) throw new Error('无法获取当前账号 UIN，请重新登录 QQ 音乐');
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistBaseRead',
+      method: 'GetPlaylistByUin',
+      param: { uin: uin },
+    },
+  };
+  const j = await musicu(payload, { what: '获取自建歌单' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, toInt(j.code, 0));
+  if (code === 1000) throw new Error('登录已失效，请重新登录 QQ 音乐');
+  if (code !== 0) throw new Error('获取自建歌单失败：' + (moduleMessage(mod) || ('错误码 ' + code)));
+  return asList(asMap(mod.data).v_playlist || asMap(mod.data).v_playlists);
+}
+
+async function resolveOwnedDirId(tid) {
+  const list = await fetchOwnedPlaylistsRaw();
+  for (let i = 0; i < list.length; i++) {
+    const item = asMap(list[i]);
+    const itemTid = toInt(item.tid !== undefined ? item.tid : item.id, 0);
+    const dirId = toInt(item.dirId !== undefined ? item.dirId : item.dirid, 0);
+    if (itemTid === tid && dirId > 0 && dirId < 200) return dirId;
+  }
+  throw new Error('未找到可管理的自建歌单，可能不是本人创建或已删除');
+}
+
+function checkPlaylistWriteResult(mod, what) {
+  const code = toInt(mod.code, 0);
+  if (code === 1000) throw new Error(what + '失败：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error(what + '失败：' + (moduleMessage(mod) || ('错误码 ' + code)));
+  const d = asMap(mod.data);
+  if (d.retCode !== undefined && toInt(d.retCode, 0) !== 0) {
+    throw new Error(what + '失败：' + (toStr(d.errMsg || d.msg) || ('错误码 ' + toInt(d.retCode, -1))));
+  }
+  return d;
+}
+
+async function playlistTracks(params) {
+  requireLoginCookie('管理歌单歌曲');
+  const p = asMap(params);
+  const pid = toInt(p.pid, 0);
+  const add = p.add === true || p.add === 1 || p.add === '1' || p.add === 'true';
+  const ids = [];
+  const rawIds = asList(p.ids);
+  for (let i = 0; i < rawIds.length; i++) {
+    const id = toInt(rawIds[i], 0);
+    if (id > 0) ids.push(id);
+  }
+  if (pid <= 0) throw new Error('歌单 ID 无效');
+  if (!ids.length) return { ok: true };
+  const dirId = await resolveOwnedDirId(pid);
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistDetailWrite',
+      method: add ? 'AddSonglist' : 'DelSonglist',
+      param: {
+        dirId: dirId,
+        v_songInfo: ids.map(function (id) { return { songId: id, songType: 0 }; }),
+      },
+    },
+  };
+  const j = await musicu(payload, { what: add ? '添加歌曲到歌单' : '从歌单移除歌曲' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, toInt(j.code, 0));
+  if (code === 1000) throw new Error((add ? '添加歌曲失败' : '移除歌曲失败') + '：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error((add ? '添加歌曲失败' : '移除歌曲失败') + '：' + (moduleMessage(mod) || ('错误码 ' + code)));
+  const d = asMap(mod.data);
+  if (d.retCode !== undefined && toInt(d.retCode, 0) !== 0) {
+    throw new Error((add ? '添加歌曲失败' : '移除歌曲失败') + '：' + (toStr(d.errMsg || d.msg) || ('错误码 ' + toInt(d.retCode, -1))));
+  }
+  hostLog('playlist.tracks pid=' + pid + ' dirId=' + dirId + ' add=' + add + ' count=' + ids.length + ' ok');
+  return { ok: true };
+}
+
+async function playlistCreate(params) {
+  requireLoginCookie('创建歌单');
+  const p = asMap(params);
+  const name = cleanText(toStr(p.name));
+  if (!name) throw new Error('歌单名称不能为空');
+  if (name.length > 20) throw new Error('歌单名称不能超过 20 个字');
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistBaseWrite',
+      method: 'AddPlaylist',
+      param: { dirName: name },
+    },
+  };
+  const j = await musicu(payload, { what: '创建歌单' });
+  const mod = asMap(j.req_0);
+  const d = checkPlaylistWriteResult(mod, '创建歌单');
+  const result = asMap(d.result && Object.keys(asMap(d.result)).length ? d.result : d);
+  const tid = toInt(result.tid !== undefined ? result.tid : (result.dirId !== undefined ? result.dirId : result.dirid), 0);
+  if (tid <= 0) throw new Error('创建歌单失败：接口未返回歌单 ID');
+  hostLog('playlist.create tid=' + tid + ' ok');
+  return tid;
+}
+
+async function playlistUpdate(params) {
+  requireLoginCookie('编辑歌单');
+  const p = asMap(params);
+  const tid = toInt(p.id, 0);
+  if (tid <= 0) throw new Error('歌单 ID 无效');
+  const hasName = p.name !== undefined && p.name !== null;
+  const hasDesc = p.description !== undefined && p.description !== null;
+  if (!hasName && !hasDesc) return { ok: true };
+  const newName = hasName ? cleanText(toStr(p.name)) : '';
+  if (hasName && (!newName || newName.length > 20)) throw new Error('歌单名称需为 1 到 20 个字');
+  const newDesc = hasDesc ? cleanText(toStr(p.description)) : '';
+  if (hasDesc && newDesc.length > 200) throw new Error('歌单简介不能超过 200 个字');
+  const dirId = await resolveOwnedDirId(tid);
+  // 读取原值并按 mask 95 原样回传，避免改名/改简介覆盖封面、标签和公开状态。
+  const readPayload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.srfDissInfo.aiDissInfo',
+      method: 'uniform_get_Dissinfo',
+      param: { dirid: dirId, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300 },
+    },
+  };
+  const rj = await musicu(readPayload, { what: '读取歌单资料' });
+  const rmod = asMap(rj.req_0);
+  if (toInt(rmod.code, 0) !== 0) throw new Error('读取歌单资料失败：' + (moduleMessage(rmod) || ('错误码 ' + toInt(rmod.code, -1))));
+  const info = asMap(asMap(rmod.data).dirinfo);
+  if (!Object.keys(info).length) throw new Error('读取歌单资料失败：歌单不存在或无权编辑');
+  const tagIds = [];
+  const tagList = asList(info.tag);
+  for (let i = 0; i < tagList.length; i++) {
+    const t = asMap(tagList[i]);
+    const tagId = toInt(t.id, 0);
+    if (tagId > 0) tagIds.push(tagId);
+  }
+  const dirShow = toInt(info.dir_show !== undefined ? info.dir_show : 1, 1);
+  const editPayload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistBaseWrite',
+      method: 'EditPlaylist',
+      param: {
+        dirId: dirId,
+        mask: 95,
+        dirNewName: hasName ? newName : toStr(info.title),
+        dirNewDesc: hasDesc ? newDesc : toStr(info.desc),
+        dirNewPicUrl: toStr(info.picurl),
+        dirNewPicUrl2: toStr(info.picurl2),
+        dirNewtaglist: tagIds.join(','),
+        dirShow: dirShow === 2 ? 2 : 1,
+      },
+    },
+  };
+  const j = await musicu(editPayload, { what: '编辑歌单' });
+  checkPlaylistWriteResult(asMap(j.req_0), '编辑歌单');
+  hostLog('playlist.update tid=' + tid + ' dirId=' + dirId + ' ok');
+  return { ok: true };
+}
+
+async function playlistDelete(params) {
+  requireLoginCookie('删除歌单');
+  const p = asMap(params);
+  const tid = toInt(p.id, 0);
+  if (tid <= 0) throw new Error('歌单 ID 无效');
+  const dirId = await resolveOwnedDirId(tid);
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistBaseWrite',
+      method: 'DelPlaylist',
+      param: { dirId: dirId },
+    },
+  };
+  const j = await musicu(payload, { what: '删除歌单' });
+  checkPlaylistWriteResult(asMap(j.req_0), '删除歌单');
+  hostLog('playlist.delete tid=' + tid + ' dirId=' + dirId + ' ok');
+  return { ok: true };
+}
+
+async function playlistSubscribe(params) {
+  requireLoginCookie('收藏歌单');
+  const p = asMap(params);
+  const tid = toInt(p.id, 0);
+  if (tid <= 0) throw new Error('歌单 ID 无效');
+  const subscribe = toInt(p.t, 0) === 1 || p.t === true;
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistFavWrite',
+      method: subscribe ? 'FavPlaylist' : 'CancelFavPlaylist',
+      param: { tid: tid },
+    },
+  };
+  const j = await musicu(payload, { what: subscribe ? '收藏歌单' : '取消收藏歌单' });
+  checkPlaylistWriteResult(asMap(j.req_0), subscribe ? '收藏歌单' : '取消收藏歌单');
+  hostLog('playlist.subscribe tid=' + tid + ' subscribe=' + subscribe + ' ok');
+  return { ok: true };
+}
+
+async function likeSet(params) {
+  requireLoginCookie('收藏歌曲');
+  const p = asMap(params);
+  const id = toInt(p.id, 0);
+  if (id <= 0) throw new Error('歌曲 ID 无效');
+  const liked = p.like === true || p.like === 1 || p.like === '1' || p.like === 'true';
+  let raw;
+  try {
+    raw = await getTrackRaw(id);
+  } catch (e) {
+    throw new Error('收藏歌曲失败：未找到歌曲信息（' + msgOf(e) + '）');
+  }
+  const mid = toStr(raw.mid || raw.songmid || raw.songMid);
+  if (!mid) throw new Error('收藏歌曲失败：歌曲缺少 mid');
+  // 先读当前红心状态，状态一致时不重复写。
+  const readPayload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.SongFavRead',
+      method: 'IsSongFanByMid',
+      param: { v_songMid: [mid] },
+    },
+  };
+  const rj = await musicu(readPayload, { what: '读取收藏状态' });
+  const rmod = asMap(rj.req_0);
+  if (toInt(rmod.code, toInt(rj.code, 0)) === 0) {
+    const fan = asMap(asMap(rmod.data).m_fan);
+    if (typeof fan[mid] === 'boolean' && fan[mid] === liked) {
+      hostLog('like.set id=' + id + ' unchanged=' + liked);
+      return { ok: true };
+    }
+  }
+  const payload = {
+    comm: makeWebComm(),
+    req_0: {
+      module: 'music.musicasset.PlaylistDetailWrite',
+      method: liked ? 'AddSonglist' : 'DelSonglist',
+      param: { dirId: 201, v_songInfo: [{ songId: id, songType: 0 }] },
+    },
+  };
+  const j = await musicu(payload, { what: liked ? '收藏歌曲' : '取消收藏歌曲' });
+  const mod = asMap(j.req_0);
+  const code = toInt(mod.code, toInt(j.code, 0));
+  if (code === 1000) throw new Error((liked ? '收藏歌曲失败' : '取消收藏歌曲失败') + '：请先登录 QQ 音乐账号');
+  if (code !== 0) throw new Error((liked ? '收藏歌曲失败' : '取消收藏歌曲失败') + '：' + (moduleMessage(mod) || ('错误码 ' + code)));
+  const d = asMap(mod.data);
+  if (d.retCode !== undefined && toInt(d.retCode, 0) !== 0) {
+    throw new Error((liked ? '收藏歌曲失败' : '取消收藏歌曲失败') + '：' + (toStr(d.errMsg || d.msg) || ('错误码 ' + toInt(d.retCode, -1))));
+  }
+  hostLog('like.set id=' + id + ' mid=' + mid + ' liked=' + liked + ' ok');
+  return { ok: true };
+}
+
+async function playlistReorder(params) {
+  const p = asMap(params);
+  const pid = toInt(p.pid, 0);
+  const ids = asList(p.ids);
+  if (pid <= 0 || !ids.length) throw new Error('歌单或歌曲列表无效');
+  throw new Error('QQ 音乐网页接口暂不支持在线调整歌单歌曲顺序，请到 QQ 音乐客户端调整');
+}
+
+// ---------------------------------------------------------------------------
+// MV
+// ---------------------------------------------------------------------------
+
+function pickMvUrl(entry) {
+  const m = asMap(entry);
+  const candidates = [];
+  const lists = [asList(m.freeflow_url), asList(m.url)];
+  for (let i = 0; i < lists.length; i++) {
+    for (let k = 0; k < lists[i].length; k++) {
+      const u = fixUrl(lists[i][k]);
+      if (/^https?:\/\//i.test(u)) candidates.push(u);
+    }
+  }
+  const valid = fixUrl(m.validUrl);
+  if (/^https?:\/\//i.test(valid)) candidates.push(valid);
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    if (/^https:\/\//i.test(candidates[i]) && /\.(mp4|m4v|mov|flv)(\?|$)/i.test(candidates[i])) return candidates[i];
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    if (/\.(mp4|m4v|mov|flv)(\?|$)/i.test(candidates[i])) return candidates[i];
+  }
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    if (/^https:\/\//i.test(candidates[i])) return candidates[i];
+  }
+  return candidates.length ? candidates[candidates.length - 1] : '';
+}
+
+async function mvDetail(params) {
+  const p = asMap(params);
+  const id = toInt(p.id, 0);
+  if (id <= 0) throw new Error('MV ID 无效');
+  const vid = toStr(mvVidCache[id]);
+  if (!vid) {
+    throw new Error('MV 信息已过期，请重新打开歌曲详情页后再试');
+  }
+  const infoPayload = {
+    comm: makeComm(),
+    req_0: {
+      module: 'video.VideoDataServer',
+      method: 'get_video_info_batch',
+      param: {
+        vidlist: [vid],
+        required: ['vid', 'name', 'desc', 'cover_pic', 'duration', 'playcnt', 'pubdate', 'singers'],
+      },
+    },
+  };
+  const urlPayload = {
+    comm: makeComm(),
+    req_0: {
+      module: 'music.stream.MvUrlProxy',
+      method: 'GetMvUrls',
+      param: {
+        vids: [vid],
+        request_type: 10003,
+        guid: '00000000000000000000000000000000',
+      },
+    },
+  };
+  const j = await musicu({
+    comm: makeComm(),
+    req_0: urlPayload.req_0,
+    req_1: infoPayload.req_0,
+  }, { what: '获取 MV 信息' });
+  const urlMod = asMap(j.req_0);
+  const infoMod = asMap(j.req_1);
+  const urlData = asMap(asMap(urlMod.data)[vid]);
+  const info = asMap(asMap(asMap(infoMod.data)[vid]));
+  const mp4 = asList(urlData.mp4);
+  let url = '';
+  const urls = {};
+  let bestType = -1;
+  for (let i = 0; i < mp4.length; i++) {
+    const entry = asMap(mp4[i]);
+    const u = pickMvUrl(entry);
+    if (!u) continue;
+    const ft = toInt(entry.filetype, 0);
+    urls[String(ft)] = u;
+    if (ft >= bestType) {
+      bestType = ft;
+      url = u;
+    }
+  }
+  if (!url) {
+    const msg = moduleMessage(urlMod) || moduleMessage(infoMod);
+    if (/会员|付费|版权|vip/i.test(msg)) throw new Error('该 MV 受版权或会员限制，暂无法播放');
+    throw new Error('该歌曲暂无可用 MV' + (msg ? '（' + msg + '）' : ''));
+  }
+  const singers = asList(info.singers);
+  const singerNames = [];
+  let artistId = 0;
+  for (let i = 0; i < singers.length; i++) {
+    const ss = asMap(singers[i]);
+    const sn = cleanText(toStr(ss.name));
+    if (sn) singerNames.push(sn);
+    if (!artistId) artistId = toInt(ss.id, 0);
+  }
+  const duration = toInt(info.duration, 0);
+  const title = cleanText(toStr(info.name || info.title || asMap(info.vi).name, 'MV'));
+  hostLog('mv.detail id=' + id + ' vid=' + vid + ' ok type=' + bestType);
+  return {
+    id: id,
+    name: title || 'MV',
+    artistName: singerNames.join(' / '),
+    artistId: artistId,
+    coverUrl: fixUrl(info.cover_pic || info.cover || info.picurl),
+    durationMs: duration > 0 ? duration * 1000 : 0,
+    playCount: toInt(info.playcnt, 0),
+    publishTime: toStr(info.pubdate || info.pubdate_str),
+    url: url,
+    urls: urls,
+    headers: { 'User-Agent': UA, 'Referer': REFERER },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 扫码登录（微信扫码登录 QQ 音乐；二维码内容为可直接渲染的确认链接）
+// ---------------------------------------------------------------------------
+
+function extractWechatUuid(html) {
+  const s = toStr(html);
+  if (!s) return '';
+  // 页面里还有 `uuid="+G+..."` 之类的 JS 拼接片段，必须优先匹配真正的二维码/轮询链接。
+  const patterns = [
+    /connect\/qrcode\/([A-Za-z0-9_+/=\-]{8,64})/,
+    /connect\/l\/qrconnect\?uuid=([A-Za-z0-9_+/=\-]{8,64})/,
+    /[?&]uuid=([A-Za-z0-9_+/=\-]{8,64})/,
+  ];
+  for (let i = 0; i < patterns.length; i++) {
+    const m = patterns[i].exec(s);
+    if (m && m[1]) return m[1];
+  }
+  return '';
+}
+
+async function authQrCreate() {
+  const url = WECHAT_QR_CONNECT_URL + '?' + buildQuery({
+    appid: WECHAT_APP_ID,
+    redirect_uri: 'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/',
+    response_type: 'code',
+    scope: 'snsapi_login',
+    state: 'qqmusic_plugin',
+  });
+  const html = await httpGetText(url, {
+    headers: { Referer: 'https://y.qq.com/' },
+    what: '获取登录二维码',
+  });
+  const uuid = extractWechatUuid(html);
+  if (!uuid) throw new Error('获取登录二维码失败：微信登录页未返回 uuid');
+  const now = Date.now();
+  const key = 'wx_' + now.toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+  qrSessions[key] = { uuid: uuid, createdAt: now, status: 'waiting' };
+  // 清理过期会话，避免内存中无限累积。
+  const keys = Object.keys(qrSessions);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (now - toInt(qrSessions[k] && qrSessions[k].createdAt, 0) > WECHAT_QR_TTL_MS * 2) delete qrSessions[k];
+  }
+  hostLog('qr.create ok key=' + key);
+  return {
+    key: key,
+    url: 'https://open.weixin.qq.com/connect/confirm?uuid=' + uuid,
+  };
+}
+
+async function exchangeWechatCode(code) {
+  const payload = {
+    comm: makeWebComm({ tmeLoginType: 1 }),
+    req_0: {
+      module: 'music.login.LoginServer',
+      method: 'Login',
+      param: { code: code, strAppid: WECHAT_APP_ID },
+    },
+  };
+  hostLog('qr.login exchanging wechat code, length=' + toStr(code).length);
+  const j = await musicu(payload, { what: '扫码登录' });
+  const mod = asMap(j.req_0);
+  const topCode = toInt(j.code, 0);
+  const modCode = toInt(mod.code, topCode);
+  if (modCode === 1000) throw new Error('扫码登录失败：登录凭证已过期，请刷新二维码');
+  if (modCode !== 0) throw new Error('扫码登录失败：' + (moduleMessage(mod) || ('错误码 ' + modCode)));
+  const d = asMap(mod.data);
+  const musickey = toStr(d.musickey || d.authst || d.qqmusic_key || d.musicKey);
+  if (!musickey) throw new Error('扫码登录失败：接口未返回登录凭证');
+  let uid = toStr(d.musicid !== undefined ? d.musicid : (d.str_musicid !== undefined ? d.str_musicid : d.uin));
+  if (/^o\d+$/i.test(uid)) uid = uid.slice(1);
+  uid = uid.replace(/\D/g, '');
+  const newJar = {
+    qm_keyst: musickey,
+    qqmusic_key: musickey,
+    musickey: musickey,
+    uin: uid || '0',
+    qqmusic_uin: uid || '0',
+    tmeLoginType: toStr(d.loginType !== undefined ? d.loginType : 1, '1'),
+    psrf_musickey_createtime: String(Math.floor(Date.now() / 1000)),
+  };
+  const copyFields = ['psrf_access_token_expiresAt', 'wxopenid', 'wxunionid', 'psrf_qqunionid', 'psrf_qqopenid'];
+  for (let i = 0; i < copyFields.length; i++) {
+    const v = toStr(d[copyFields[i]]);
+    if (v) newJar[copyFields[i]] = v;
+  }
+  if (toStr(d.encryptUin)) newJar.psrf_qqunionid = toStr(d.encryptUin);
+  const r = await fetchAccountByCookie(newJar);
+  if (!r.ok) throw new Error(r.message || '扫码登录失败：登录态校验未通过');
+  // 校验成功后才替换并落盘，避免无效凭证写入 state.json。
+  cookieJar = parseCookieText(cookieHeaderFromJar(newJar));
+  account = normalizeAccount(r.account);
+  saveState();
+  hostLog('qr.login authorized uid=' + account.userId);
+  return account;
+}
+
+async function authQrPoll(params) {
+  const p = asMap(params);
+  const key = toStr(p.key);
+  const sess = key ? qrSessions[key] : null;
+  if (!sess) return { status: 'expired', message: '二维码已失效，请重新生成' };
+  if (Date.now() - toInt(sess.createdAt, 0) > WECHAT_QR_TTL_MS) {
+    delete qrSessions[key];
+    return { status: 'expired', message: '二维码已过期，请重新生成' };
+  }
+  const url = WECHAT_QR_POLL_URL + '?' + buildQuery({ uuid: sess.uuid, _: Date.now() });
+  let text = '';
+  try {
+    text = await httpGetText(url, {
+      headers: { Referer: 'https://open.weixin.qq.com/' },
+      what: '查询扫码状态',
+    });
+  } catch (e) {
+    hostLog('qr.poll network error key=' + key + ': ' + msgOf(e));
+    return { status: 'waiting', message: '正在等待扫码结果，请稍后重试' };
+  }
+  const mCode = /wx_errcode\s*=\s*(\d+)/.exec(text);
+  const errcode = mCode ? toInt(mCode[1], 408) : 408;
+  const mCodeVal = /wx_code\s*=\s*['"]([^'"]*)['"]/.exec(text);
+  const wxCode = mCodeVal ? mCodeVal[1] : '';
+  if (errcode === 405 && wxCode) {
+    try {
+      const acc = await exchangeWechatCode(wxCode);
+      delete qrSessions[key];
+      return { status: 'authorized', message: '登录成功', account: acc };
+    } catch (e) {
+      hostLog('qr.poll authorized but exchange failed: ' + msgOf(e));
+      return { status: 'failed', message: msgOf(e) };
+    }
+  }
+  if (errcode === 404) {
+    sess.status = 'scanned';
+    return { status: 'scanned', message: '已扫描，请在手机上确认登录' };
+  }
+  if (errcode === 403 || errcode === 402 || errcode === 500) {
+    delete qrSessions[key];
+    return { status: 'expired', message: '二维码已失效，请重新生成' };
+  }
+  sess.status = 'waiting';
+  return { status: 'waiting', message: '请使用微信扫码登录 QQ 音乐' };
+}
+
+// ---------------------------------------------------------------------------
 // 账号（Cookie 登录，先校验再落盘）
 // ---------------------------------------------------------------------------
 
@@ -2073,32 +3126,57 @@ async function dispatch(method, params) {
     case 'lyric.get':
       return await lyricGet(p);
 
-    // 歌单 / 推荐 / 榜单
+    // 歌单 / 推荐 / 榜单 / 私人 FM
     case 'playlist.get':
       return await playlistGet(p);
     case 'playlist.hot':
       return await playlistHot(p);
+    case 'playlist.user':
+      return await playlistUser(p);
+    case 'playlist.likedIds':
+      return await playlistLikedIds(p);
+    case 'playlist.tracks':
+      return await playlistTracks(p);
+    case 'playlist.create':
+      return await playlistCreate(p);
+    case 'playlist.update':
+      return await playlistUpdate(p);
+    case 'playlist.delete':
+      return await playlistDelete(p);
+    case 'playlist.reorder':
+      return await playlistReorder(p);
+    case 'playlist.subscribe':
+      return await playlistSubscribe(p);
+    case 'like.set':
+      return await likeSet(p);
     case 'recommend.playlists':
       return await recommendPlaylists();
     case 'recommend.daily':
       return await recommendDaily();
+    case 'recommend.fm':
+      return await recommendFm();
+    case 'fm.trash':
+      return await fmTrash(p);
     case 'charts.list':
       return await chartsList();
 
-    // 艺人 / 专辑
+    // 艺人 / 专辑 / MV
     case 'artist.detail':
       return await artistDetail(p);
     case 'artist.songs':
       return await artistSongs(p);
     case 'album.detail':
       return await albumDetail(p);
+    case 'mv.detail':
+      return await mvDetail(p);
 
-    // 评论（只读）
+    // 评论
     case 'comments.get':
       return await commentsGet(p);
     case 'comments.add':
+      return await commentsAdd(p);
     case 'comments.delete':
-      throw new Error('QQ 音乐插件仅支持浏览评论，暂不支持发表或删除评论');
+      return await commentsDelete(p);
 
     // 账号
     case 'auth.state':
@@ -2110,16 +3188,15 @@ async function dispatch(method, params) {
     case 'auth.logout':
       return await logoutAccount();
     case 'auth.qr.create':
+      return await authQrCreate();
     case 'auth.qr.poll':
-      throw new Error('QQ 音乐插件当前仅支持 Cookie 登录，暂不支持扫码登录');
+      return await authQrPoll(p);
     case 'auth.login.phone':
     case 'auth.login.sms':
     case 'auth.sms.send':
-      throw new Error('QQ 音乐插件当前仅支持 Cookie 登录，不支持手机号或短信验证码登录');
+      throw new Error('QQ 音乐插件不支持手机号或短信验证码登录，请使用扫码或 Cookie 登录');
 
     // 未声明能力对应的只读空结构（宿主隐藏入口；直接调用也不伪造数据）
-    case 'playlist.user':
-    case 'playlist.likedIds':
     case 'user.follows':
     case 'user.subscribedArtists':
     case 'user.subscribedAlbums':
@@ -2135,18 +3212,6 @@ async function dispatch(method, params) {
       return { userId: 0, nickname: '', avatarUrl: '', signature: '', follows: 0, followeds: 0, eventCount: 0, listenSongs: 0, birthdayMs: 0, province: 0, city: 0, recentSongs: [] };
     case 'user.level':
       return { level: 0, listenSongs: 0 };
-    case 'recommend.fm':
-      throw new Error('QQ 音乐插件暂不支持私人 FM');
-
-    // 歌单管理 / 收藏（未声明 playlist 能力，宿主不展示入口）
-    case 'playlist.tracks':
-    case 'playlist.create':
-    case 'playlist.update':
-    case 'playlist.delete':
-    case 'playlist.reorder':
-    case 'playlist.subscribe':
-    case 'like.set':
-      throw new Error('QQ 音乐插件当前仅支持浏览歌单，暂不支持歌单管理或收藏');
 
     default:
       throw new Error('QQ 音乐插件不支持的方法：' + (m || '(空)'));
