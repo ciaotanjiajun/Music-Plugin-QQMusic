@@ -1,0 +1,29 @@
+name: Bootstrap qqmusic sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bootstrap-qqmusic.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download verify and commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/vZaK3QQSH8" -o /tmp/plugin.js
+          echo "8d855999e416f2909212fb63f9133a3b71347cc3e9bb2c5e6a80cf1c8aaccf0f  /tmp/plugin.js" | sha256sum -c -
+          cp /tmp/plugin.js plugins/qqmusic/plugin.js
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/bootstrap-qqmusic.yml
+          git add plugins/qqmusic/plugin.js
+          git commit -m "chore(qqmusic): sync test version 2026.12.27.1"
+          git push
