@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.26
+ * @version 2026.12.27.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.26';
+const PLUGIN_VERSION = '2026.12.27.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -259,6 +259,475 @@ function b64ToUtf8(input) {
   }
   return utf8BytesToString(bytes);
 }
+// ---------------------------------------------------------------------------
+// QRC 音译解密（QQ 音乐私有 3DES + zlib，纯 JavaScript 实现）
+// ---------------------------------------------------------------------------
+
+let qdesReady = false;
+let qdesDecryptSchedules = null;
+let qdesIpLeft = null;
+let qdesIpRight = null;
+let qdesInvIpLeft = null;
+let qdesInvIpRight = null;
+let qdesSp = null;
+let qdesEboxHigh = null;
+let qdesEboxLow = null;
+
+function qdesPermuteFromKeyBytes(key, table) {
+  let output = 0n;
+  let bitMask = 1n << BigInt(table.length - 1);
+  for (let i = 0; i < table.length; i++) {
+    const pos = table[i];
+    const wordIndex = pos >> 5;
+    const bitInWord = pos & 31;
+    const byteInWord = bitInWord >> 3;
+    const bitInByte = bitInWord & 7;
+    const byteIndex = wordIndex * 4 + 3 - byteInWord;
+    if ((key[byteIndex] >> (7 - bitInByte)) & 1) output |= bitMask;
+    bitMask >>= 1n;
+  }
+  return output;
+}
+function qdesRotateLeft28(value, amount) {
+  const mask = 0xfffffff0n;
+  const val = value & mask;
+  return ((val << BigInt(amount)) | (val >> BigInt(28 - amount))) & mask;
+}
+function qdesKeySchedule(key, encrypt) {
+  const schedule = new Int32Array(32);
+  const keyPermC = [56,48,40,32,24,16,8,0,57,49,41,33,25,17,9,1,58,50,42,34,26,18,10,2,59,51,43,35];
+  const keyPermD = [62,54,46,38,30,22,14,6,61,53,45,37,29,21,13,5,60,52,44,36,28,20,12,4,27,19,11,3];
+  const compression = [13,16,10,23,0,4,2,27,14,5,20,9,22,18,11,3,25,7,15,6,26,19,12,1,40,51,30,36,46,54,29,39,50,44,32,47,43,48,38,55,33,52,45,41,49,35,28,31];
+  const shifts = [1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1];
+  let c = qdesPermuteFromKeyBytes(key, keyPermC) << 4n;
+  let d = qdesPermuteFromKeyBytes(key, keyPermD) << 4n;
+  for (let i = 0; i < 16; i++) {
+    c = qdesRotateLeft28(c, shifts[i]);
+    d = qdesRotateLeft28(d, shifts[i]);
+    const toGen = encrypt ? i : 15 - i;
+    let bits = 0n;
+    for (let k = 0; k < compression.length; k++) {
+      const pos = compression[k];
+      const bit = pos < 28 ? (c >> BigInt(31 - pos)) & 1n : (d >> BigInt(31 - (pos - 27))) & 1n;
+      if (bit === 1n) bits |= 1n << BigInt(47 - k);
+    }
+    const b5 = Number((bits >> 40n) & 0xffn);
+    const b4 = Number((bits >> 32n) & 0xffn);
+    const b3 = Number((bits >> 24n) & 0xffn);
+    const b2 = Number((bits >> 16n) & 0xffn);
+    const b1 = Number((bits >> 8n) & 0xffn);
+    const b0 = Number(bits & 0xffn);
+    schedule[toGen * 2] = (b5 << 16) | (b4 << 8) | b3;
+    schedule[toGen * 2 + 1] = (b2 << 16) | (b1 << 8) | b0;
+  }
+  return schedule;
+}
+function qdesInit() {
+  if (qdesReady) return;
+  const sBoxes = [
+    [14,4,13,1,2,15,11,8,3,10,6,12,5,9,0,7,0,15,7,4,14,2,13,1,10,6,12,11,9,5,3,8,4,1,14,8,13,6,2,11,15,12,9,7,3,10,5,0,15,12,8,2,4,9,1,7,5,11,3,14,10,0,6,13],
+    [15,1,8,14,6,11,3,4,9,7,2,13,12,0,5,10,3,13,4,7,15,2,8,15,12,0,1,10,6,9,11,5,0,14,7,11,10,4,13,1,5,8,12,6,9,3,2,15,13,8,10,1,3,15,4,2,11,6,7,12,0,5,14,9],
+    [10,0,9,14,6,3,15,5,1,13,12,7,11,4,2,8,13,7,0,9,3,4,6,10,2,8,5,14,12,11,15,1,13,6,4,9,8,15,3,0,11,1,2,12,5,10,14,7,1,10,13,0,6,9,8,7,4,15,14,3,11,5,2,12],
+    [7,13,14,3,0,6,9,10,1,2,8,5,11,12,4,15,13,8,11,5,6,15,0,3,4,7,2,12,1,10,14,9,10,6,9,0,12,11,7,13,15,1,3,14,5,2,8,4,3,15,0,6,10,10,13,8,9,4,5,11,12,7,2,14],
+    [2,12,4,1,7,10,11,6,8,5,3,15,13,0,14,9,14,11,2,12,4,7,13,1,5,0,15,10,3,9,8,6,4,2,1,11,10,13,7,8,15,9,12,5,6,3,0,14,11,8,12,7,1,14,2,13,6,15,0,9,10,4,5,3],
+    [12,1,10,15,9,2,6,8,0,13,3,4,14,7,5,11,10,15,4,2,7,12,9,5,6,1,13,14,0,11,3,8,9,14,15,5,2,8,12,3,7,0,4,10,1,13,11,6,4,3,2,12,9,5,15,10,11,14,1,7,6,0,8,13],
+    [4,11,2,14,15,0,8,13,3,12,9,7,5,10,6,1,13,0,11,7,4,9,1,10,14,3,5,12,2,15,8,6,1,4,11,13,12,3,7,14,10,15,6,8,0,5,9,2,6,11,13,8,1,4,10,7,9,5,0,15,14,2,3,12],
+    [13,2,8,4,6,15,11,1,10,9,3,14,5,0,12,7,1,15,13,8,10,3,7,4,12,5,6,11,0,14,9,2,7,11,4,1,9,12,14,2,0,6,10,13,15,3,5,8,2,1,14,7,4,10,8,13,15,12,9,0,3,5,6,11]
+  ];
+  const pBox = [16,7,20,21,29,12,28,17,1,15,23,26,5,18,31,10,2,8,24,14,32,27,3,9,19,13,30,6,22,11,4,25];
+  const eBox = [32,1,2,3,4,5,4,5,6,7,8,9,8,9,10,11,12,13,12,13,14,15,16,17,16,17,18,19,20,21,20,21,22,23,24,25,24,25,26,27,28,29,28,29,30,31,32,1];
+  const ipRule = [34,42,50,58,2,10,18,26,36,44,52,60,4,12,20,28,38,46,54,62,6,14,22,30,40,48,56,64,8,16,24,32,33,41,49,57,1,9,17,25,35,43,51,59,3,11,19,27,37,45,53,61,5,13,21,29,39,47,55,63,7,15,23,31];
+  const invIpRule = [37,5,45,13,53,21,61,29,38,6,46,14,54,22,62,30,39,7,47,15,55,23,63,31,40,8,48,16,56,24,64,32,33,1,41,9,49,17,57,25,34,2,42,10,50,18,58,26,35,3,43,11,51,19,59,27,36,4,44,12,52,20,60,28];
+  qdesIpLeft = new Int32Array(2048);
+  qdesIpRight = new Int32Array(2048);
+  qdesInvIpLeft = new Int32Array(2048);
+  qdesInvIpRight = new Int32Array(2048);
+  function applyPerm(input, rule) {
+    let output = 0n;
+    for (let i = 0; i < 64; i++) {
+      if ((input >> BigInt(64 - rule[i])) & 1n) output |= 1n << BigInt(63 - i);
+    }
+    return output;
+  }
+  for (let bytePos = 0; bytePos < 8; bytePos++) {
+    for (let byteVal = 0; byteVal < 256; byteVal++) {
+      const input = BigInt(byteVal) << BigInt(56 - bytePos * 8);
+      const ip = applyPerm(input, ipRule);
+      const idx = (bytePos << 8) | byteVal;
+      qdesIpLeft[idx] = Number((ip >> 32n) & 0xffffffffn) | 0;
+      qdesIpRight[idx] = Number(ip & 0xffffffffn) | 0;
+      const inv = applyPerm(input, invIpRule);
+      qdesInvIpLeft[idx] = Number((inv >> 32n) & 0xffffffffn) | 0;
+      qdesInvIpRight[idx] = Number(inv & 0xffffffffn) | 0;
+    }
+  }
+  qdesSp = new Int32Array(512);
+  for (let box = 0; box < 8; box++) {
+    for (let input = 0; input < 64; input++) {
+      const idx = (input & 0x20) | ((input & 0x1f) >> 1) | ((input & 1) << 4);
+      const pre = sBoxes[box][idx] << (28 - box * 4);
+      let out = 0;
+      for (let i = 0; i < 32; i++) {
+        if (pre & (1 << (32 - pBox[i]))) out |= 1 << (31 - i);
+      }
+      qdesSp[(box << 6) | input] = out;
+    }
+  }
+  qdesEboxHigh = new Int32Array(1024);
+  qdesEboxLow = new Int32Array(1024);
+  for (let chunk = 0; chunk < 4; chunk++) {
+    const shift = (3 - chunk) * 8;
+    for (let byteVal = 0; byteVal < 256; byteVal++) {
+      let high = 0, low = 0;
+      const input = byteVal << shift;
+      for (let i = 0; i < 24; i++) if ((input >>> (32 - eBox[i])) & 1) high |= 1 << (23 - i);
+      for (let i = 24; i < 48; i++) if ((input >>> (32 - eBox[i])) & 1) low |= 1 << (47 - i);
+      const idx = (chunk << 8) | byteVal;
+      qdesEboxHigh[idx] = high;
+      qdesEboxLow[idx] = low;
+    }
+  }
+  function bytesKey(s) {
+    const a = new Uint8Array(8);
+    for (let i = 0; i < 8; i++) a[i] = s.charCodeAt(i);
+    return a;
+  }
+  qdesDecryptSchedules = [
+    qdesKeySchedule(bytesKey('!@#)(NHL'), false),
+    qdesKeySchedule(bytesKey('123ZXC!@'), true),
+    qdesKeySchedule(bytesKey('!@#)(*$%'), false)
+  ];
+  qdesReady = true;
+}
+function qdesF(state, keyHigh, keyLow) {
+  const b0 = (state >>> 24) & 0xff;
+  const b1 = (state >>> 16) & 0xff;
+  const b2 = (state >>> 8) & 0xff;
+  const b3 = state & 0xff;
+  const high = qdesEboxHigh[b0] | qdesEboxHigh[256 | b1] | qdesEboxHigh[512 | b2] | qdesEboxHigh[768 | b3];
+  const low = qdesEboxLow[b0] | qdesEboxLow[256 | b1] | qdesEboxLow[512 | b2] | qdesEboxLow[768 | b3];
+  const xh = high ^ keyHigh;
+  const xl = low ^ keyLow;
+  return qdesSp[(xh >>> 18) & 0x3f] |
+    qdesSp[64 | ((xh >>> 12) & 0x3f)] |
+    qdesSp[128 | ((xh >>> 6) & 0x3f)] |
+    qdesSp[192 | (xh & 0x3f)] |
+    qdesSp[256 | ((xl >>> 18) & 0x3f)] |
+    qdesSp[320 | ((xl >>> 12) & 0x3f)] |
+    qdesSp[384 | ((xl >>> 6) & 0x3f)] |
+    qdesSp[448 | (xl & 0x3f)];
+}
+function qdesCryptBlock(input, inOff, output, outOff, schedule) {
+  let left = 0, right = 0;
+  for (let i = 0; i < 8; i++) {
+    const idx = (i << 8) | input[inOff + i];
+    left |= qdesIpLeft[idx];
+    right |= qdesIpRight[idx];
+  }
+  for (let i = 0; i < 15; i++) {
+    const tmp = right;
+    right = (left ^ qdesF(right, schedule[i * 2], schedule[i * 2 + 1])) >>> 0;
+    left = tmp;
+  }
+  left = (left ^ qdesF(right, schedule[30], schedule[31])) >>> 0;
+  let outLeft = 0, outRight = 0;
+  for (let i = 0; i < 4; i++) {
+    const il = (i << 8) | ((left >>> (24 - i * 8)) & 0xff);
+    outLeft |= qdesInvIpLeft[il];
+    outRight |= qdesInvIpRight[il];
+    const ir = ((i + 4) << 8) | ((right >>> (24 - i * 8)) & 0xff);
+    outLeft |= qdesInvIpLeft[ir];
+    outRight |= qdesInvIpRight[ir];
+  }
+  output[outOff] = (outLeft >>> 24) & 0xff;
+  output[outOff + 1] = (outLeft >>> 16) & 0xff;
+  output[outOff + 2] = (outLeft >>> 8) & 0xff;
+  output[outOff + 3] = outLeft & 0xff;
+  output[outOff + 4] = (outRight >>> 24) & 0xff;
+  output[outOff + 5] = (outRight >>> 16) & 0xff;
+  output[outOff + 6] = (outRight >>> 8) & 0xff;
+  output[outOff + 7] = outRight & 0xff;
+}
+function inflateZlibBytes(input) {
+  if (!input || input.length < 6) throw new Error('zlib too short');
+  const cmf = input[0], flg = input[1];
+  if ((cmf & 0x0f) !== 8) throw new Error('zlib bad method');
+  if (((cmf << 8) + flg) % 31 !== 0) throw new Error('zlib bad header');
+  if (flg & 0x20) throw new Error('zlib dict unsupported');
+  let pos = 2, bitBuf = 0, bitCnt = 0;
+  const out = [];
+  const maxOut = 4 * 1024 * 1024;
+  const lenBase = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
+  const lenExtra = [0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0];
+  const distBase = [1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577];
+  const distExtra = [0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13];
+  function ensure(extra) {
+    if (out.length + extra > maxOut) throw new Error('inflate too large');
+  }
+  function readBits(n) {
+    if (n <= 0) return 0;
+    while (bitCnt < n) {
+      if (pos >= input.length) throw new Error('inflate eof');
+      bitBuf |= input[pos++] << bitCnt;
+      bitCnt += 8;
+    }
+    const v = bitBuf & ((1 << n) - 1);
+    bitBuf >>>= n;
+    bitCnt -= n;
+    return v;
+  }
+  function buildHuffman(lengths) {
+    const counts = new Array(16).fill(0);
+    for (let i = 0; i < lengths.length; i++) {
+      const len = lengths[i];
+      if (len < 0 || len > 15) throw new Error('inflate bad length');
+      counts[len]++;
+    }
+    counts[0] = 0;
+    const symbols = [];
+    let total = 0;
+    for (let len = 1; len <= 15; len++) {
+      for (let i = 0; i < counts[len]; i++) symbols.push(0);
+      total += counts[len];
+    }
+    const cursor = new Array(16).fill(0);
+    let off = 0;
+    for (let len = 1; len <= 15; len++) {
+      cursor[len] = off;
+      off += counts[len];
+    }
+    for (let sym = 0; sym < lengths.length; sym++) {
+      const len = lengths[sym];
+      if (len > 0) symbols[cursor[len]++] = sym;
+    }
+    return { counts: counts, symbols: symbols };
+  }
+  function decodeSym(h) {
+    let code = 0, first = 0, index = 0;
+    for (let len = 1; len <= 15; len++) {
+      code |= readBits(1);
+      const count = h.counts[len];
+      if (code - count < first) return h.symbols[index + (code - first)];
+      index += count;
+      first += count;
+      first <<= 1;
+      code <<= 1;
+    }
+    throw new Error('inflate bad code');
+  }
+  function decodeBlock(litTree, distTree) {
+    while (true) {
+      const sym = decodeSym(litTree);
+      if (sym < 256) {
+        ensure(1);
+        out.push(sym);
+      } else if (sym === 256) {
+        return;
+      } else if (sym <= 285) {
+        const li = sym - 257;
+        const len = lenBase[li] + (lenExtra[li] ? readBits(lenExtra[li]) : 0);
+        const dsym = decodeSym(distTree);
+        if (dsym > 29) throw new Error('inflate bad dist');
+        const dist = distBase[dsym] + (distExtra[dsym] ? readBits(distExtra[dsym]) : 0);
+        if (dist > out.length) throw new Error('inflate dist too far');
+        ensure(len);
+        for (let i = 0; i < len; i++) out.push(out[out.length - dist]);
+      } else {
+        throw new Error('inflate bad symbol');
+      }
+    }
+  }
+  let fixedLit = null, fixedDist = null;
+  while (true) {
+    const bfinal = readBits(1);
+    const btype = readBits(2);
+    if (btype === 0) {
+      bitBuf = 0;
+      bitCnt = 0;
+      if (pos + 4 > input.length) throw new Error('inflate stored eof');
+      const len = input[pos] | (input[pos + 1] << 8);
+      const nlen = input[pos + 2] | (input[pos + 3] << 8);
+      pos += 4;
+      if ((len ^ 0xffff) !== nlen) throw new Error('inflate stored bad len');
+      ensure(len);
+      for (let i = 0; i < len; i++) out.push(input[pos++]);
+    } else if (btype === 1) {
+      if (!fixedLit) {
+        const ll = new Array(288);
+        for (let i = 0; i < 144; i++) ll[i] = 8;
+        for (let i = 144; i < 256; i++) ll[i] = 9;
+        for (let i = 256; i < 280; i++) ll[i] = 7;
+        for (let i = 280; i < 288; i++) ll[i] = 8;
+        fixedLit = buildHuffman(ll);
+        fixedDist = buildHuffman(new Array(32).fill(5));
+      }
+      decodeBlock(fixedLit, fixedDist);
+    } else if (btype === 2) {
+      const hlit = readBits(5) + 257;
+      const hdist = readBits(5) + 1;
+      const hclen = readBits(4) + 4;
+      const order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15];
+      const clLens = new Array(19).fill(0);
+      for (let i = 0; i < hclen; i++) clLens[order[i]] = readBits(3);
+      const clTree = buildHuffman(clLens);
+      const lengths = [];
+      const total = hlit + hdist;
+      while (lengths.length < total) {
+        const sym = decodeSym(clTree);
+        if (sym < 16) {
+          lengths.push(sym);
+        } else if (sym === 16) {
+          if (!lengths.length) throw new Error('inflate repeat no prev');
+          const prev = lengths[lengths.length - 1];
+          const rep = 3 + readBits(2);
+          for (let i = 0; i < rep; i++) lengths.push(prev);
+        } else if (sym === 17) {
+          const rep = 3 + readBits(3);
+          for (let i = 0; i < rep; i++) lengths.push(0);
+        } else if (sym === 18) {
+          const rep = 11 + readBits(7);
+          for (let i = 0; i < rep; i++) lengths.push(0);
+        } else {
+          throw new Error('inflate bad cl symbol');
+        }
+        if (lengths.length > total) throw new Error('inflate too many lengths');
+      }
+      decodeBlock(buildHuffman(lengths.slice(0, hlit)), buildHuffman(lengths.slice(hlit)));
+    } else {
+      throw new Error('inflate bad block type');
+    }
+    if (bfinal) break;
+  }
+  bitBuf = 0;
+  bitCnt = 0;
+  if (pos + 4 <= input.length) {
+    const expected = ((input[pos] << 24) | (input[pos + 1] << 16) | (input[pos + 2] << 8) | input[pos + 3]) >>> 0;
+    let a = 1, b = 0;
+    for (let i = 0; i < out.length; i++) {
+      a = (a + out[i]) % 65521;
+      b = (b + a) % 65521;
+    }
+    if ((((b << 16) | a) >>> 0) !== expected) throw new Error('inflate bad adler32');
+  }
+  return out;
+}
+function qdesDecryptHex(hex) {
+  qdesInit();
+  const raw = toStr(hex);
+  if (!raw || raw.length % 16 !== 0 || !/^[0-9a-fA-F]+$/.test(raw)) throw new Error('bad hex');
+  const count = raw.length / 2;
+  const enc = new Uint8Array(count);
+  for (let i = 0; i < count; i++) enc[i] = parseInt(raw.substr(i * 2, 2), 16);
+  const dec = new Uint8Array(count);
+  const tmp1 = new Uint8Array(8);
+  const tmp2 = new Uint8Array(8);
+  for (let i = 0; i < count; i += 8) {
+    qdesCryptBlock(enc, i, tmp1, 0, qdesDecryptSchedules[0]);
+    qdesCryptBlock(tmp1, 0, tmp2, 0, qdesDecryptSchedules[1]);
+    qdesCryptBlock(tmp2, 0, dec, i, qdesDecryptSchedules[2]);
+  }
+  return inflateZlibBytes(dec);
+}
+function pad2(n) {
+  return n < 10 ? '0' + n : String(n);
+}
+function qrcMsToLrcTime(ms) {
+  const totalCs = Math.floor(Math.max(0, ms) / 10);
+  const cs = totalCs % 100;
+  const totalSec = (totalCs - cs) / 100;
+  const sec = totalSec % 60;
+  const min = (totalSec - sec) / 60;
+  return '[' + pad2(min) + ':' + pad2(sec) + '.' + pad2(cs) + ']';
+}
+function qrcContentToLrc(content) {
+  const src = toStr(content);
+  if (!src) return '';
+  const lines = src.split(/\r?\n/);
+  const out = [];
+  let qrcLines = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].replace(/\r$/, '');
+    const m = line.match(/^\[(\d+),(\d+)\]([\s\S]*)$/);
+    if (!m) {
+      if (line.trim()) out.push(line.trim());
+      continue;
+    }
+    qrcLines++;
+    const start = parseInt(m[1], 10);
+    const text = m[3].replace(/\(\d+,\d+\)/g, '').replace(/\s+/g, ' ').trim();
+    out.push(qrcMsToLrcTime(start) + text);
+  }
+  if (!qrcLines) return src;
+  return out.join('\n');
+}
+function parseLrcTimestampsMs(lrc) {
+  const out = [];
+  const lines = toStr(lrc).split(/\r?\n/);
+  const re = /^\[(\d+):(\d+)(?:\.(\d{1,3}))?\]/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(re);
+    if (!m) continue;
+    let frac = m[3] || '0';
+    if (frac.length === 2) frac += '0';
+    else if (frac.length === 1) frac += '00';
+    frac = frac.slice(0, 3);
+    out.push(parseInt(m[1], 10) * 60000 + parseInt(m[2], 10) * 1000 + parseInt(frac, 10));
+  }
+  return out;
+}
+function alignRomajiTimeline(romaji, lrc) {
+  if (!romaji || !lrc) return romaji;
+  const lrcMs = parseLrcTimestampsMs(lrc);
+  if (!lrcMs.length) return romaji;
+  const lines = romaji.split(/\r?\n/);
+  const re = /^\[(\d+):(\d+)\.(\d+)\]([\s\S]*)$/;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(re);
+    if (!m) continue;
+    const ms = parseInt(m[1], 10) * 60000 + parseInt(m[2], 10) * 1000 + parseInt(m[3], 10) * 10;
+    let best = -1, bestDiff = 21;
+    for (let j = 0; j < lrcMs.length; j++) {
+      const diff = Math.abs(lrcMs[j] - ms);
+      if (diff < bestDiff) { bestDiff = diff; best = lrcMs[j]; }
+    }
+    if (best >= 0) lines[i] = qrcMsToLrcTime(best) + m[4];
+  }
+  return lines.join('\n');
+}
+function extractQrcText(xml) {
+  const s = toStr(xml);
+  if (!s) return '';
+  const m = s.match(/LyricContent\s*=\s*"([\s\S]*?)"\s*\/>/i) || s.match(/LyricContent\s*=\s*'([\s\S]*?)'\s*\/>/i);
+  if (!m) return '';
+  const content = decodeEntities(m[1]);
+  return content ? qrcContentToLrc(content) : '';
+}
+function decodeQrcRomaHex(hex) {
+  const bytes = qdesDecryptHex(hex);
+  let text = utf8BytesToString(bytes);
+  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  const lrc = extractQrcText(text);
+  if (lrc) return lrc;
+  // 少数数据可能直接是未包裹 XML 的 LRC 文本。
+  if (text.indexOf('[') >= 0) return qrcContentToLrc(text);
+  return '';
+}
+function decodeRomaField(v) {
+  const raw = toStr(v);
+  if (!raw) return { text: '', failed: false, rawPresent: false };
+  if (/^[0-9a-fA-F]+$/.test(raw) && raw.length >= 32 && raw.length % 16 === 0) {
+    try {
+      const text = decodeQrcRomaHex(raw);
+      if (text) return { text: text, failed: false, rawPresent: true };
+      return { text: '', failed: true, rawPresent: true };
+    } catch (_e) {
+      return { text: '', failed: true, rawPresent: true };
+    }
+  }
+  const text = decodeOptionalTextField(v);
+  return { text: text, failed: false, rawPresent: false };
+}
+
 function decodeLyricField(v) {
   const raw = toStr(v);
   if (!raw) return '';
@@ -272,7 +741,8 @@ function decodeLyricField(v) {
   }
   return decodeEntities(raw);
 }
-// 翻译 / 音译字段：兼容明文与 Base64，遇到二进制乱码或不可读内容一律丢弃。
+// 翻译 / 音译字段：翻译兼容明文与 Base64；音译优先按 QRC 密文解密并转行级 LRC。
+// 遇到不可读内容一律返回空串，不把密文或乱码当结果。
 function decodeOptionalTextField(v) {
   const raw = toStr(v);
   if (!raw) return '';
@@ -1156,7 +1626,7 @@ async function streamResolve(params) {
 }
 
 // ---------------------------------------------------------------------------
-// 歌词（行级 + 翻译；yrc/ytlrc/yromalrc 恒为空串，由宿主回退线性进度）
+// 歌词（行级 + 翻译 + withRomaji 门控音译；yrc/ytlrc/yromalrc 恒为空串，由宿主回退线性进度）
 // ---------------------------------------------------------------------------
 
 async function fetchLyricPrimaryOnce(mid, id, noCookie) {
@@ -1212,7 +1682,7 @@ async function fetchLyricPrimaryOnce(mid, id, noCookie) {
   const d = asMap(mod.data);
   const lrc = decodeLyricField(d.lyric);
   const translated = decodeOptionalTextField(d.trans);
-  const romaji = decodeOptionalTextField(d.roma);
+  const romaRes = decodeRomaField(d.roma);
   return {
     ok: true,
     kind: lrc ? 'ok' : 'empty',
@@ -1223,7 +1693,8 @@ async function fetchLyricPrimaryOnce(mid, id, noCookie) {
     error: '',
     lrc: lrc,
     translated: translated,
-    romaji: romaji,
+    romaji: romaRes.text,
+    romaFailed: romaRes.failed,
   };
 }
 
@@ -1273,7 +1744,7 @@ async function fetchLyricFallbackOnce(mid, id) {
   }
   const lrc = decodeLyricField(j.lyric);
   const translated = decodeOptionalTextField(j.trans || j.translated);
-  const romaji = decodeOptionalTextField(j.roma || j.romalrc);
+  const romaRes = decodeRomaField(j.roma || j.romalrc);
   return {
     ok: true,
     kind: lrc ? 'ok' : 'empty',
@@ -1284,7 +1755,8 @@ async function fetchLyricFallbackOnce(mid, id) {
     error: '',
     lrc: lrc,
     translated: translated,
-    romaji: romaji,
+    romaji: romaRes.text,
+    romaFailed: romaRes.failed,
   };
 }
 
@@ -1312,14 +1784,15 @@ function logLyricAttempt(tag, id, mid, attempt, r) {
     return;
   }
   hostLog(head + ' status=ok code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=' + r.lrc.length +
-    ' transLen=' + r.translated.length + ' romaLen=' + r.romaji.length + tail);
+    ' transLen=' + r.translated.length + ' romaLen=' + r.romaji.length + (r.romaFailed ? ' romaFailed=true' : '') + tail);
 }
 
 async function lyricGet(params) {
   const p = asMap(params);
   const id = toInt(p.id, 0);
   if (id <= 0) throw new Error('歌曲 ID 无效');
-  hostLog('lyric.get id=' + id + ' withRomaji=' + (p.withRomaji === true) + ' logged=' + hasLoginCookie());
+  const wantRomaji = p.withRomaji === true;
+  hostLog('lyric.get id=' + id + ' withRomaji=' + wantRomaji + ' logged=' + hasLoginCookie());
 
   let raw = null;
   let trackErr = '';
@@ -1375,11 +1848,13 @@ async function lyricGet(params) {
   let fallbackState = 'skipped';
   let lastErrText = '';
   let hadHardFailure = false;
+  let romajiFailed = false;
 
   function applyLyric(r) {
     lrc = r.lrc || '';
     if (r.translated) translated = r.translated;
-    if (r.romaji) romaji = r.romaji;
+    if (r.romaFailed) romajiFailed = true;
+    if (wantRomaji && r.romaji) romaji = alignRomajiTimeline(r.romaji, lrc);
   }
 
   if (mid) {
@@ -1477,16 +1952,18 @@ async function lyricGet(params) {
         message = '获取歌词失败，请稍后重试';
       }
     }
+  } else if (wantRomaji && romajiFailed && !romaji) {
+    message = '音译歌词解析失败，请稍后重试';
   }
 
   hostLog('lyric.result id=' + id + ' mid=' + (mid || '-') + ' source=' + (lrc ? 'ok' : (hadHardFailure ? 'failed' : (responded ? 'empty' : 'failed'))) +
     ' primary=' + primaryState + ' fallback=' + fallbackState + ' lrcLen=' + lrc.length +
-    ' transLen=' + translated.length + ' message=' + message);
+    ' transLen=' + translated.length + ' romaLen=' + (wantRomaji ? romaji.length : 0) + ' message=' + message);
 
   return {
     lrc: lrc,
     translated: lrc ? translated : '',
-    romaji: lrc ? romaji : '',
+    romaji: lrc && wantRomaji ? romaji : '',
     yrc: '',
     ytlrc: '',
     yromalrc: '',
