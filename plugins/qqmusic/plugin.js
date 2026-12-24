@@ -3,17 +3,17 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.24.3
+ * @version 2026.12.24.4
  * @author ciaotanjiajun
  * @description QQ音乐在线源
- * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js
  */
 'use strict';
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.24.3';
+const PLUGIN_VERSION = '2026.12.24.4';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -35,6 +35,8 @@ const CAPABILITIES = [
   'auth.cookie',
   'auth.qr',
   'user',
+  'user.follows',
+  'user.followers',
 ];
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -3916,12 +3918,22 @@ function qqExtractFields(input) {
   const region = qqResolveRegion(provinceRaw, cityRaw, locRaw);
 
   const followKeys = ['follownum', 'follow_num', 'followNum', 'follownums', 'follows', 'FollowNum', 'Follows'];
+  const followUserKeys = ['followusernum', 'follow_user_num', 'followUserNum', 'followuser', 'FollowUserNum', 'FollowUsers'];
+  const followSingerKeys = ['followsingernum', 'follow_singer_num', 'followSingerNum', 'followsinger', 'FollowSingerNum', 'FollowSingers'];
   const fanKeys = ['fansnum', 'fans_num', 'fansNum', 'followeds', 'followers', 'FansNum', 'Fans'];
   const eventKeys = ['eventnum', 'event_num', 'eventCount', 'event_cnt', 'feednum', 'feed_num', 'feedCount', 'dynamicnum', 'dynamic_num', 'dynamicCount', 'momentnum', 'timelineNum', 'EventNum', 'EventCount', 'FeedNum', 'DynamicNum', 'DynamicCount', 'MomentNum'];
   const listenKeys = ['listennum', 'listen_num', 'listenSongs', 'listen_songs', 'listenCount', 'ListenNum', 'ListenSongs'];
   const levelKeys = ['cur_level', 'curLevel', 'level', 'lv'];
 
   const follows = qqPickNumVal(nums, followKeys);
+  const followUsersRaw = qqPickNumVal(nums, followUserKeys);
+  const followSingersRaw = qqPickNumVal(nums, followSingerKeys);
+  const followUsers = followUsersRaw !== undefined ? followUsersRaw : qqPickNumVal(merged, followUserKeys);
+  const followSingers = followSingersRaw !== undefined ? followSingersRaw : qqPickNumVal(merged, followSingerKeys);
+  let followsOut = follows !== undefined ? follows : qqPickNumVal(merged, followKeys);
+  if (followsOut === undefined && followUsers !== undefined && followSingers !== undefined) {
+    followsOut = followUsers + followSingers;
+  }
   const followeds = qqPickNumVal(nums, fanKeys);
   const friends = qqPickNumVal(nums, ['frdnum', 'friendnum', 'friendsNum', 'friend_num', 'FriendsNum']);
   const listenSongs = qqPickNumVal(nums, listenKeys);
@@ -3942,7 +3954,9 @@ function qqExtractFields(input) {
     birthdayMs: birthdayMs > 0 ? birthdayMs : undefined,
     province: region.province > 0 ? region.province : undefined,
     city: region.city > 0 ? region.city : undefined,
-    follows: follows !== undefined ? follows : qqPickNumVal(merged, followKeys),
+    follows: followsOut,
+    followUsers: followUsers,
+    followSingers: followSingers,
     followeds: followeds !== undefined ? followeds : qqPickNumVal(merged, fanKeys),
     friends: friends !== undefined ? friends : qqPickNumVal(merged, ['frdnum', 'friendnum', 'friendsNum', 'FriendsNum']),
     listenSongs: listenSongs !== undefined ? listenSongs : qqPickNumVal(merged, listenKeys),
@@ -4101,12 +4115,14 @@ async function fetchBaseUserInfo(identifiers, candidateJar) {
   return { ok: false, message: lastMessage };
 }
 
-async function fetchLegacyProfile(candidateJar) {
+async function fetchLegacyProfile(candidateJar, targetUinRaw) {
   const jar = candidateJar || cookieJar;
   const uin = loginUinFromJar(jar);
+  const targetUin = toStr(targetUinRaw).replace(/\D+/g, '').replace(/^0+/, '');
+  const isOther = !!(targetUin && targetUin !== uin);
   const key = loginKeyFromJar(jar) || toStr(jar.p_skey);
   const gtk = key ? hash33(key, 5381) : 5381;
-  const url = 'https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?' + buildQuery({
+  const query = {
     g_tk: gtk,
     format: 'json',
     inCharset: 'utf-8',
@@ -4116,11 +4132,13 @@ async function fetchLegacyProfile(candidateJar) {
     ct: 20,
     needNewCode: 0,
     loginUin: uin,
-    hostUin: 0,
-    userid: 0,
+    hostUin: isOther ? targetUin : 0,
+    userid: isOther ? targetUin : 0,
     reqfrom: 1,
     reqtype: 0,
-  });
+  };
+  if (isOther) query.uin = targetUin;
+  const url = 'https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg?' + buildQuery(query);
   const j = await httpGetJson(url, {
     cookieHeader: cookieHeaderFromJar(jar),
     what: '获取账号资料',
@@ -4138,6 +4156,8 @@ async function fetchLegacyProfile(candidateJar) {
   const nums = asMap(creator.nums);
   const lv = qqFirstMap(creator.lvinfo, data.lvinfo);
   const followKeys = ['follownum', 'follow_num', 'followNum'];
+  const followUserKeys = ['followusernum', 'follow_user_num', 'followUserNum'];
+  const followSingerKeys = ['followsingernum', 'follow_singer_num', 'followSingerNum'];
   const fanKeys = ['fansnum', 'fans_num', 'fansNum'];
   const listenKeys = ['listennum', 'listen_num', 'listenNum'];
   const levelKeys = ['level', 'cur_level', 'curLevel'];
@@ -4146,6 +4166,11 @@ async function fetchLegacyProfile(candidateJar) {
   fields.signature = fields.signature || cleanMultiline(toStr(creator.desc || creator.signature));
   fields.euin = fields.euin || toStr(creator.encrypt_uin || creator.encryptUin);
   fields.follows = qqPickNumVal(nums, followKeys) !== undefined ? qqPickNumVal(nums, followKeys) : fields.follows;
+  fields.followUsers = qqPickNumVal(nums, followUserKeys) !== undefined ? qqPickNumVal(nums, followUserKeys) : fields.followUsers;
+  fields.followSingers = qqPickNumVal(nums, followSingerKeys) !== undefined ? qqPickNumVal(nums, followSingerKeys) : fields.followSingers;
+  if (fields.follows === undefined && fields.followUsers !== undefined && fields.followSingers !== undefined) {
+    fields.follows = fields.followUsers + fields.followSingers;
+  }
   fields.followeds = qqPickNumVal(nums, fanKeys) !== undefined ? qqPickNumVal(nums, fanKeys) : fields.followeds;
   fields.listenSongs = qqPickNumVal(nums, listenKeys) !== undefined ? qqPickNumVal(nums, listenKeys) : fields.listenSongs;
   fields.level = qqPickNumVal(lv, levelKeys) !== undefined ? qqPickNumVal(lv, levelKeys) : fields.level;
@@ -4497,6 +4522,642 @@ function emptyUserDetail(extra) {
   }, asMap(extra));
 }
 
+// ---------------------------------------------------------------------------
+// 社交关系（关注 / 粉丝 / 收藏歌手 / 收藏专辑）
+// ---------------------------------------------------------------------------
+
+function qqPositiveInt(v) {
+  if (v === undefined || v === null || v === '') return 0;
+  if (typeof v === 'object') return 0;
+  const n = toInt(v, 0);
+  return n > 0 ? n : 0;
+}
+
+function qqPickText(obj, keys) {
+  const m = asMap(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const v = m[keys[i]];
+    if (v !== undefined && v !== null && v !== '') return toStr(v);
+  }
+  return '';
+}
+
+function qqPickImage(obj, keys) {
+  const m = asMap(obj);
+  let v = qqPickVal(m, keys);
+  if (v && typeof v === 'object') {
+    v = qqPickVal(asMap(v), ['url', 'Url', 'urlList', 'avatarUrl', 'src']);
+  }
+  return fixUrl(toStr(v));
+}
+
+function qqPickBool(v) {
+  if (v === true || v === 1 || v === '1' || v === 'true') return true;
+  return false;
+}
+
+function qqStableId(prefix, key) {
+  const s = String(prefix || '') + ':' + String(key || '');
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const n = (h >>> 0) & 0x7fffffff;
+  return n > 0 ? n : 1;
+}
+
+function qqTimestampMs(v) {
+  if (v === undefined || v === null || v === '') return 0;
+  if (typeof v === 'string' && !/^\d+$/.test(v.trim())) {
+    const parsed = Date.parse(v);
+    return isFinite(parsed) && parsed > 0 ? parsed : 0;
+  }
+  const n = toInt(v, 0);
+  if (n <= 0) return 0;
+  return n < 100000000000 ? n * 1000 : n;
+}
+
+function qqIsAuthCode(code) {
+  return code === 1000 || code === 1001 || code === 1002 || code === 80050 || code === 80000 || code === -1000;
+}
+
+async function qqSocialProfileFields(ctx, what) {
+  if (ctx.legacyFields) return ctx.legacyFields;
+  try {
+    const target = ctx.targetUin !== ctx.ownUin ? ctx.targetUin : '';
+    const r = await fetchLegacyProfile(ctx.jar, target);
+    if (r && r.ok) return r.fields || {};
+    hostLog('social.profile ' + what + ' failed message=' + qqShortMsg((r && r.message) || '接口返回为空'));
+  } catch (e) {
+    hostLog('social.profile ' + what + ' error=' + qqShortMsg(msgOf(e)));
+  }
+  return null;
+}
+
+async function qqSocialContext(what, uidRaw) {
+  requireLoginCookie(what);
+  const jar = cookieJar;
+  const ownUin = loginUinFromJar(jar);
+  let targetUin = toStr(uidRaw).replace(/\D+/g, '').replace(/^0+/, '');
+  if (!targetUin) targetUin = ownUin;
+  let euin = toStr(jar.euin || jar.psrf_qqunionid || jar.encryptUin || jar.encrypt_uin);
+  let legacyFields = null;
+  if (targetUin === ownUin) {
+    if (!euin) {
+      let r;
+      try {
+        r = await qqRequestUserInfo(jar);
+      } catch (e) {
+        throw new Error(what + '失败：' + msgOf(e));
+      }
+      if (!r || !r.ok) {
+        if (r && r.invalid) throw new Error(what + '失败：登录已失效，请重新登录 QQ 音乐账号');
+        throw new Error(what + '失败：' + ((r && r.message) || '登录状态校验失败'));
+      }
+      const fields = qqExtractFields(r.data);
+      euin = toStr(fields.euin || euin);
+    }
+  } else {
+    try {
+      const r = await fetchLegacyProfile(jar, targetUin);
+      if (r && r.ok) {
+        legacyFields = r.fields || {};
+        euin = toStr(legacyFields.euin || euin);
+      }
+    } catch (e) {
+      hostLog('social.profile target error=' + qqShortMsg(msgOf(e)));
+    }
+    if (!euin) throw new Error(what + '失败：无法获取目标账号的加密标识，暂时无法查看该账号的列表');
+  }
+  if (!euin) throw new Error(what + '失败：无法获取账号加密标识，请重新登录 QQ 音乐账号');
+  return { jar: jar, ownUin: ownUin, targetUin: targetUin, euin: euin, legacyFields: legacyFields };
+}
+
+async function qqSocialModuleCall(moduleName, method, param, ctx, what, tag) {
+  const attempts = [
+    { name: 'android', comm: qqAndroidComm(ctx.jar, ctx.euin) },
+    { name: 'web', comm: makeWebComm() },
+  ];
+  let authFailed = false;
+  let lastMessage = '';
+  for (let i = 0; i < attempts.length; i++) {
+    const attempt = attempts[i];
+    try {
+      const payload = {
+        comm: attempt.comm,
+        req_0: { module: moduleName, method: method, param: param },
+      };
+      const j = await musicu(payload, { cookieHeader: cookieHeaderFromJar(ctx.jar), what: what });
+      const topCode = toInt(j.code, 0);
+      const mod = asMap(j.req_0);
+      const code = mod.code !== undefined && mod.code !== null ? toInt(mod.code, topCode) : topCode;
+      const message = qqShortMsg(moduleMessage(mod, '') || toStr(j.msg || j.message));
+      hostLog('social.' + tag + ' mode=' + attempt.name + ' code=' + code + ' top=' + topCode);
+      if (code === 0 && topCode === 0) {
+        return { data: asMap(mod.data), mod: mod, code: code, topCode: topCode };
+      }
+      if (qqIsAuthCode(code) || qqIsAuthCode(topCode)) {
+        authFailed = true;
+        lastMessage = message || ('错误码 ' + (code || topCode));
+        continue;
+      }
+      lastMessage = message || ('错误码 ' + (code || topCode));
+    } catch (e) {
+      lastMessage = msgOf(e);
+      hostLog('social.' + tag + ' mode=' + attempt.name + ' error=' + qqShortMsg(lastMessage));
+    }
+  }
+  if (authFailed) {
+    throw new Error(what + '失败：登录已失效或 Cookie 无效，请重新登录 QQ 音乐账号');
+  }
+  throw new Error(what + '失败：' + (lastMessage || '接口返回异常'));
+}
+
+function qqParseRelationPage(data, what) {
+  const d = asMap(data);
+  const lockFlag = toInt(qqPickVal(d, ['LockFlag', 'lockFlag']), 0);
+  if (lockFlag !== 0) {
+    const lockMsg = cleanText(toStr(qqPickVal(d, ['LockMsg', 'lockMsg'])) || '对方设置了隐私权限，无法查看');
+    throw new Error(what + '失败：' + lockMsg);
+  }
+  let listRaw = qqPickVal(d, ['List', 'list', 'users', 'v_list']);
+  const totalRaw = qqPickVal(d, ['Total', 'total']);
+  const totalNum = qqNumValue(totalRaw);
+  if (listRaw === undefined || listRaw === null) {
+    if (totalNum !== undefined && totalNum === 0) {
+      listRaw = [];
+    } else {
+      throw new Error(what + '失败：接口返回缺少 List 字段，请稍后重试');
+    }
+  }
+  if (!Array.isArray(listRaw)) {
+    throw new Error(what + '失败：接口返回列表格式异常');
+  }
+  let hasMore = false;
+  if (d.HasMore !== undefined) hasMore = qqPickBool(d.HasMore);
+  else if (d.hasMore !== undefined) hasMore = qqPickBool(d.hasMore);
+  else if (totalNum !== undefined) hasMore = false;
+  return { rows: listRaw, total: totalNum, hasMore: hasMore };
+}
+
+async function qqFetchLegacyFollowSingers(ctx, from, size, what) {
+  const jar = ctx.jar;
+  const key = loginKeyFromJar(jar) || toStr(jar.p_skey);
+  const gtk = key ? hash33(key, 5381) : 5381;
+  const page = Math.floor(from / size) + 1;
+  const inPageOffset = from % size;
+  const url = 'https://c.y.qq.com/rsc/fcgi-bin/fcg_order_singer_getlist.fcg?' + buildQuery({
+    utf8: 1,
+    page: page,
+    perpage: size,
+    uin: ctx.ownUin,
+    format: 'json',
+    g_tk: gtk,
+  });
+  let j;
+  try {
+    j = await httpGetJson(url, {
+      cookieHeader: cookieHeaderFromJar(jar),
+      headers: { Referer: 'https://y.qq.com/' },
+      what: '旧版关注歌手接口',
+    });
+  } catch (e) {
+    throw new Error('旧版关注歌手接口请求失败：' + msgOf(e));
+  }
+  const code = j.code !== undefined && j.code !== null ? toInt(j.code, -1) : 0;
+  hostLog('social.legacy_singers code=' + code);
+  if (qqIsAuthCode(code)) throw new Error('登录已失效，请重新登录 QQ 音乐账号');
+  if (code !== 0) {
+    throw new Error(toStr(j.msg || j.message) || ('错误码 ' + code));
+  }
+  let rows;
+  if (Array.isArray(j.data)) rows = j.data;
+  else {
+    const d = asMap(j.data);
+    const listKeys = ['List', 'list', 'SingerList', 'singer_list', 'singerlist', 'v_list', 'vec_singer', 'FollowList', 'follow_list', 'Items', 'items'];
+    const listRaw = qqPickVal(d, listKeys);
+    rows = Array.isArray(listRaw) ? listRaw : [];
+  }
+  const total = qqNumValue(qqPickVal(asMap(j.data), ['Total', 'total', 'Count', 'count', 'totalNum']));
+  const sliced = rows.slice(inPageOffset, inPageOffset + size);
+  return { rows: sliced, total: total, hasMore: total !== undefined ? from + sliced.length < total : sliced.length >= size };
+}
+
+async function qqFetchFollowSingersPage(ctx, from, size, what) {
+  const param = { HostUin: ctx.euin, From: from, Size: size };
+  let res;
+  try {
+    res = await qqSocialModuleCall('music.concern.RelationList', 'GetFollowSingerList', param, ctx, what, 'singers');
+  } catch (e) {
+    const msg = msgOf(e);
+    if (!/登录已失效|Cookie 无效|请先登录|网络请求失败|接口返回异常/.test(msg)) {
+      try {
+        return await qqFetchLegacyFollowSingers(ctx, from, size, what);
+      } catch (e2) {
+        throw new Error(msg + '；旧接口回退失败：' + msgOf(e2));
+      }
+    }
+    throw e;
+  }
+  return qqParseRelationPage(res.data, what);
+}
+
+async function qqFetchFollowUsersPage(ctx, from, size, what) {
+  const param = { HostUin: ctx.euin, MID: '', From: from, Size: size, FromPos: '' };
+  const res = await qqSocialModuleCall('music.concern.RelationList', 'GetFollowUserList', param, ctx, what, 'users');
+  return qqParseRelationPage(res.data, what);
+}
+
+async function qqFetchFansPage(ctx, from, size, what) {
+  const param = { HostUin: ctx.euin, From: from, Size: size, FromPos: '' };
+  const res = await qqSocialModuleCall('music.concern.RelationList', 'GetFansList', param, ctx, what, 'fans');
+  return qqParseRelationPage(res.data, what);
+}
+
+function qqMapUserRow(raw, mode) {
+  const row = asMap(raw);
+  const nested = qqFirstMap(row.user, row.userInfo, row.userinfo, row.info, row.base);
+  const d = Object.keys(nested).length ? Object.assign({}, row, nested) : row;
+  const other = qqFirstMap(d.OtherInfo, d.otherInfo, d.other_info);
+  const nickname = cleanText(qqPickText(d, ['Name', 'name', 'NickName', 'nickname', 'Nick', 'nick', 'UserName', 'userName']));
+  let avatarUrl = qqPickImage(d, ['AvatarUrl', 'avatarUrl', 'Avatar', 'avatar', 'HeadPic', 'headpic', 'HeadUrl', 'headurl', 'pic', 'Pic']);
+  const signature = cleanMultiline(qqPickText(d, ['Desc', 'desc', 'Signature', 'signature', 'Intro', 'intro', 'description']));
+  const encUin = qqPickText(d, ['EncUin', 'encUin', 'EncryptUin', 'encryptUin', 'encrypt_uin', 'euin', 'Euin']);
+  const mid = qqPickText(d, ['MID', 'mid', 'SingerMid', 'singerMid', 'MusicID', 'musicid']);
+  let numeric = qqPositiveInt(qqPickVal(d, ['UIN', 'Uin', 'uin', 'UserId', 'UserID', 'userId', 'UID', 'uid', 'ID', 'Id', 'id']));
+  if (!numeric) {
+    numeric = qqPositiveInt(qqPickVal(other, ['SingerID', 'SingerId', 'UserID', 'UserId', 'UIN', 'Uin', 'uin', 'ID', 'id']));
+  }
+  if (!numeric && /^\d{5,}$/.test(encUin)) numeric = qqPositiveInt(encUin);
+  if (!numeric) {
+    const stableKey = encUin || mid || nickname || avatarUrl;
+    if (!stableKey) return null;
+    numeric = qqStableId(mode === 'singer' ? 'artist_user' : 'user', stableKey);
+  }
+  if (mode === 'singer' && !avatarUrl && mid) avatarUrl = avatarFromSingerMid(mid);
+  if (!nickname && !avatarUrl && !encUin && !mid) return null;
+  const follows = qqPickNumVal(d, ['FollowNum', 'follow_num', 'followNum', 'follows', 'Follows']);
+  const followeds = qqPickNumVal(d, ['FanNum', 'fan_num', 'fansnum', 'fansNum', 'FansNum', 'followeds', 'followers']);
+  const value = {
+    userId: numeric,
+    nickname: nickname,
+    avatarUrl: avatarUrl,
+    signature: signature,
+    follows: follows !== undefined ? follows : 0,
+    followeds: followeds !== undefined ? followeds : 0,
+    eventCount: 0,
+    listenSongs: 0,
+    birthdayMs: 0,
+    province: 0,
+    city: 0,
+    recentSongs: [],
+  };
+  const keys = ['i:' + numeric];
+  if (encUin) keys.push('e:' + encUin);
+  if (mid) keys.push('m:' + mid);
+  return { value: value, keys: keys };
+}
+
+function qqAppendUserRows(out, seen, rows, mode, what, limit) {
+  let added = 0;
+  let validRows = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (limit !== undefined && out.length >= limit) break;
+    const mapped = qqMapUserRow(rows[i], mode);
+    if (!mapped) continue;
+    validRows++;
+    let dup = false;
+    for (let k = 0; k < mapped.keys.length; k++) {
+      if (seen[mapped.keys[k]]) { dup = true; break; }
+    }
+    if (dup) continue;
+    for (let k = 0; k < mapped.keys.length; k++) seen[mapped.keys[k]] = true;
+    out.push(mapped.value);
+    added++;
+  }
+  if (rows.length > 0 && validRows === 0) {
+    throw new Error(what + '失败：用户条目解析失败');
+  }
+  return added;
+}
+
+function qqMappedUserList(rows, mode, what) {
+  const out = [];
+  const seen = {};
+  let validRows = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const mapped = qqMapUserRow(rows[i], mode);
+    if (!mapped) continue;
+    validRows++;
+    let dup = false;
+    for (let k = 0; k < mapped.keys.length; k++) {
+      if (seen[mapped.keys[k]]) { dup = true; break; }
+    }
+    if (dup) continue;
+    for (let k = 0; k < mapped.keys.length; k++) seen[mapped.keys[k]] = true;
+    out.push(mapped.value);
+  }
+  if (rows.length > 0 && validRows === 0) {
+    throw new Error(what + '失败：用户条目解析失败');
+  }
+  return out;
+}
+
+function qqMapArtistRow(raw) {
+  const row = asMap(raw);
+  const nested = qqFirstMap(row.singer, row.Singer, row.baseInfo, row.BasicInfo, row.basicInfo, row.info);
+  const d = Object.keys(nested).length ? Object.assign({}, row, nested) : row;
+  const other = qqFirstMap(d.OtherInfo, d.otherInfo, d.other_info);
+  const mid = qqPickText(d, ['MID', 'mid', 'SingerMid', 'singerMid']);
+  const name = cleanText(qqPickText(d, ['Name', 'name', 'SingerName', 'singerName', 'singername', 'title']));
+  let avatarUrl = qqPickImage(d, ['AvatarUrl', 'avatarUrl', 'Avatar', 'avatar', 'SingerPic', 'singerPic', 'picUrl', 'pic', 'HeadPic']);
+  if (!avatarUrl && mid) avatarUrl = avatarFromSingerMid(mid);
+  let numeric = qqPositiveInt(qqPickVal(other, ['SingerID', 'SingerId', 'singerId', 'ID', 'id']));
+  if (!numeric) numeric = qqPositiveInt(qqPickVal(d, ['SingerID', 'SingerId', 'singerId', 'SingerId', 'ID', 'id', 'Uin', 'uin']));
+  if (!numeric) {
+    const stableKey = mid || name || avatarUrl;
+    if (!stableKey) return null;
+    numeric = qqStableId('artist', stableKey);
+  }
+  if (!name && !mid && !avatarUrl) return null;
+  const briefDesc = cleanMultiline(qqPickText(d, ['Desc', 'desc', 'Description', 'description', 'Signature', 'signature']));
+  const albumCount = qqPickNumVal(d, ['AlbumNum', 'albumNum', 'AlbumCount', 'albumCount', 'album_num', 'album_count']);
+  const mvCount = qqPickNumVal(d, ['MvNum', 'mvNum', 'MvCount', 'mvCount', 'mv_num', 'mv_count']);
+  const value = {
+    id: numeric,
+    name: name,
+    avatarUrl: avatarUrl,
+    briefDesc: briefDesc,
+    albumCount: albumCount !== undefined ? albumCount : 0,
+    mvCount: mvCount !== undefined ? mvCount : 0,
+  };
+  const keys = ['i:' + numeric];
+  if (mid) keys.push('m:' + mid);
+  return { value: value, keys: keys };
+}
+
+function qqMappedArtistList(rows, what) {
+  const out = [];
+  const seen = {};
+  let validRows = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const mapped = qqMapArtistRow(rows[i]);
+    if (!mapped) continue;
+    validRows++;
+    let dup = false;
+    for (let k = 0; k < mapped.keys.length; k++) {
+      if (seen[mapped.keys[k]]) { dup = true; break; }
+    }
+    if (dup) continue;
+    for (let k = 0; k < mapped.keys.length; k++) seen[mapped.keys[k]] = true;
+    out.push(mapped.value);
+  }
+  if (rows.length > 0 && validRows === 0) {
+    throw new Error(what + '失败：歌手条目解析失败');
+  }
+  return out;
+}
+
+function qqMapAlbumRow(raw) {
+  const row = asMap(raw);
+  const nested = qqFirstMap(row.album, row.Album, row.basicInfo, row.info);
+  const d = Object.keys(nested).length ? Object.assign({}, row, nested) : row;
+  const mid = qqPickText(d, ['mid', 'albumMid', 'albumMID', 'albummid', 'pmid']);
+  const name = cleanText(qqPickText(d, ['name', 'albumName', 'albumname', 'album_name', 'title']));
+  let coverUrl = qqPickImage(d, ['logo', 'coverUrl', 'cover', 'picurl', 'picUrl', 'albumPic', 'album_pic']);
+  if (!coverUrl && mid) coverUrl = coverFromAlbumMid(mid);
+  let artistName = '';
+  const singerRaw = Array.isArray(d.v_singer) ? d.v_singer : (Array.isArray(d.singer) ? d.singer : (Array.isArray(d.singers) ? d.singers : []));
+  const names = [];
+  for (let i = 0; i < singerRaw.length; i++) {
+    const s = asMap(singerRaw[i]);
+    const sn = cleanText(qqPickText(s, ['name', 'singerName', 'singername', 'title']));
+    if (sn && names.indexOf(sn) < 0) names.push(sn);
+  }
+  if (names.length) artistName = names.join(' / ');
+  if (!artistName) artistName = cleanText(qqPickText(d, ['singerName', 'singername', 'artistName', 'singername']));
+  let numeric = qqPositiveInt(qqPickVal(d, ['id', 'albumID', 'albumId', 'albumid', 'album_id']));
+  if (!numeric) {
+    const stableKey = mid || name || coverUrl;
+    if (!stableKey) return null;
+    numeric = qqStableId('album', stableKey);
+  }
+  if (!name && !mid && !coverUrl) return null;
+  const publishRaw = qqPickVal(d, ['pubtime', 'publishTime', 'publish_time', 'publicTime', 'publishDate']);
+  const value = {
+    id: numeric,
+    name: name,
+    coverUrl: coverUrl,
+    artistName: artistName,
+    publishTimeMs: qqTimestampMs(publishRaw),
+  };
+  const keys = ['i:' + numeric];
+  if (mid) keys.push('m:' + mid);
+  return { value: value, keys: keys };
+}
+
+function qqMappedAlbumList(rows, what) {
+  const out = [];
+  const seen = {};
+  let validRows = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const mapped = qqMapAlbumRow(rows[i]);
+    if (!mapped) continue;
+    validRows++;
+    let dup = false;
+    for (let k = 0; k < mapped.keys.length; k++) {
+      if (seen[mapped.keys[k]]) { dup = true; break; }
+    }
+    if (dup) continue;
+    for (let k = 0; k < mapped.keys.length; k++) seen[mapped.keys[k]] = true;
+    out.push(mapped.value);
+  }
+  if (rows.length > 0 && validRows === 0) {
+    throw new Error(what + '失败：专辑条目解析失败');
+  }
+  return out;
+}
+
+async function userFollows(params) {
+  const what = '获取关注列表';
+  const p = asMap(params);
+  const ctx = await qqSocialContext(what, p.uid);
+  const limit = clampInt(p.limit, 1, 100, 30);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  const fields = await qqSocialProfileFields(ctx, 'follows');
+  let singerTotal;
+  let userTotal;
+  if (fields) {
+    if (fields.followSingers !== undefined) singerTotal = Math.max(0, toInt(fields.followSingers, 0));
+    if (fields.followUsers !== undefined) userTotal = Math.max(0, toInt(fields.followUsers, 0));
+  }
+  const out = [];
+  const seen = {};
+  let sPos = offset;
+  let uPos = 0;
+  let sDone = false;
+  if (singerTotal !== undefined && offset >= singerTotal) {
+    sDone = true;
+    uPos = offset - singerTotal;
+  }
+  // 关注列表由「关注歌手」和「关注用户」两段组成，按歌手在前、用户在后合并去重。
+  if (!sDone) {
+    let guard = 0;
+    while (!sDone && out.length < limit && guard < 5) {
+      guard++;
+      const page = await qqFetchFollowSingersPage(ctx, sPos, limit, what);
+      if (page.total !== undefined) singerTotal = page.total;
+      const rows = page.rows;
+      if (!rows.length) {
+        sDone = true;
+        break;
+      }
+      const before = out.length;
+      qqAppendUserRows(out, seen, rows, 'singer', what, limit);
+      sPos += rows.length;
+      if (singerTotal !== undefined) sDone = sPos >= singerTotal;
+      else sDone = rows.length < limit || out.length === before;
+      if (out.length >= limit) break;
+    }
+  }
+  if (out.length >= limit) return out;
+  let uDone = userTotal !== undefined && uPos >= userTotal;
+  let guard = 0;
+  while (!uDone && out.length < limit && guard < 5) {
+    guard++;
+    const page = await qqFetchFollowUsersPage(ctx, uPos, limit, what);
+    if (page.total !== undefined) userTotal = page.total;
+    const rows = page.rows;
+    if (!rows.length) break;
+    const before = out.length;
+    qqAppendUserRows(out, seen, rows, 'user', what, limit);
+    uPos += rows.length;
+    if (userTotal !== undefined) uDone = uPos >= userTotal;
+    else uDone = rows.length < limit;
+    if (out.length === before && uDone) break;
+  }
+  hostLog('social.follows result=' + out.length + ' offset=' + offset + ' limit=' + limit);
+  return out;
+}
+
+async function userFollowers(params) {
+  const what = '获取粉丝列表';
+  const p = asMap(params);
+  const ctx = await qqSocialContext(what, p.uid);
+  const limit = clampInt(p.limit, 1, 100, 30);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  const page = await qqFetchFansPage(ctx, offset, limit, what);
+  const out = qqMappedUserList(page.rows, 'user', what);
+  hostLog('social.followers result=' + out.length + ' offset=' + offset + ' limit=' + limit);
+  return out;
+}
+
+async function subscribedArtists(params) {
+  const what = '获取收藏歌手';
+  const p = asMap(params);
+  const ctx = await qqSocialContext(what, 0);
+  const limit = clampInt(p.limit, 1, 100, 30);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  const page = await qqFetchFollowSingersPage(ctx, offset, limit, what);
+  const out = qqMappedArtistList(page.rows, what);
+  hostLog('social.subscribedArtists result=' + out.length + ' offset=' + offset + ' limit=' + limit);
+  return out;
+}
+
+async function qqFetchSubscribedAlbumsLegacy(ctx, offset, limit, what) {
+  const jar = ctx.jar;
+  const key = loginKeyFromJar(jar) || toStr(jar.p_skey);
+  const gtk = key ? hash33(key, 5381) : 5381;
+  const uin = ctx.ownUin || loginUinFromJar(jar);
+  const url = 'https://c.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg?' + buildQuery({
+    g_tk: gtk,
+    format: 'json',
+    inCharset: 'utf-8',
+    outCharset: 'utf-8',
+    notice: 0,
+    platform: 'yqq.json',
+    needNewCode: 0,
+    ct: 24,
+    cv: 4747474,
+    cid: 205360956,
+    userid: uin,
+    reqtype: 2,
+    sin: offset,
+    ein: offset + Math.max(0, limit - 1),
+    uin: uin,
+    loginUin: uin,
+    hostUin: 0,
+  });
+  const j = await httpGetJson(url, {
+    cookieHeader: cookieHeaderFromJar(jar),
+    headers: { Referer: 'https://y.qq.com/' },
+    what: what,
+  });
+  const code = j.code !== undefined && j.code !== null ? toInt(j.code, -1) : 0;
+  hostLog('social.legacy_albums code=' + code);
+  if (qqIsAuthCode(code)) throw new Error('登录已失效，请重新登录 QQ 音乐账号');
+  if (code !== 0) {
+    const msg = qqShortMsg(toStr(j.msg || j.message));
+    throw new Error(msg || ('错误码 ' + code));
+  }
+  const d = asMap(j.data);
+  let raw = qqPickVal(d, ['albumlist', 'albumList', 'list', 'v_list']);
+  if (raw === undefined || raw === null) {
+    const total = qqNumValue(qqPickVal(d, ['totalalbum', 'total', 'Total']));
+    if (total !== undefined && total === 0) raw = [];
+    else throw new Error('接口返回缺少 albumlist 字段');
+  }
+  if (!Array.isArray(raw)) throw new Error('接口返回专辑列表格式异常');
+  const rows = raw.slice(0, limit);
+  return qqMappedAlbumList(rows, what);
+}
+
+async function subscribedAlbums(params) {
+  const what = '获取收藏专辑';
+  const p = asMap(params);
+  const ctx = await qqSocialContext(what, 0);
+  const limit = clampInt(p.limit, 1, 100, 30);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  let modernError = '';
+  try {
+    const res = await qqSocialModuleCall(
+      'music.musicasset.AlbumFavRead',
+      'GetAlbumFavInfo_v2',
+      { euin: ctx.euin, offset: offset, size: limit },
+      ctx,
+      what,
+      'albums'
+    );
+    const d = asMap(res.data);
+    let raw = qqPickVal(d, ['v_list', 'v_album', 'list', 'albumlist']);
+    if (raw === undefined || raw === null) {
+      const total = qqNumValue(qqPickVal(d, ['total', 'Total', 'number', 'count']));
+      if (total !== undefined && total === 0) raw = [];
+      else throw new Error(what + '失败：接口返回缺少 v_list 字段');
+    }
+    if (!Array.isArray(raw)) throw new Error(what + '失败：接口返回专辑列表格式异常');
+    const out = qqMappedAlbumList(raw, what);
+    hostLog('social.subscribedAlbums source=modern result=' + out.length + ' offset=' + offset + ' limit=' + limit);
+    return out;
+  } catch (e) {
+    modernError = msgOf(e);
+    if (modernError.indexOf(what + '失败：') === 0) modernError = modernError.slice((what + '失败：').length);
+    hostLog('social.albums modern failed error=' + qqShortMsg(modernError));
+  }
+  try {
+    const out = await qqFetchSubscribedAlbumsLegacy(ctx, offset, limit, what);
+    hostLog('social.subscribedAlbums source=legacy result=' + out.length + ' offset=' + offset + ' limit=' + limit);
+    return out;
+  } catch (e2) {
+    const combined = modernError + '；' + msgOf(e2);
+    if (/登录已失效|Cookie 无效|请先登录|80000|80050|1000/.test(combined)) {
+      throw new Error(what + '失败：登录已失效或 Cookie 无效，请重新登录 QQ 音乐账号');
+    }
+    throw new Error(what + '失败：' + combined);
+  }
+}
+
 async function userDetail(params) {
   const p = asMap(params);
   if (!hasLoginCookie()) {
@@ -4818,6 +5479,17 @@ async function dispatch(method, params) {
       return await userDetail(p);
     case 'user.level':
       return await userLevel();
+    case 'user.follows':
+      return await userFollows(p);
+    case 'user.followers':
+      return await userFollowers(p);
+    case 'user.subscribedArtists':
+      return await subscribedArtists(p);
+    case 'user.subscribedAlbums':
+      return await subscribedAlbums(p);
+    case 'user.events':
+      hostLog('social.events unsupported reason=no_reliable_api');
+      throw new Error('QQ 音乐暂不支持查看用户动态');
     case 'auth.cookie.help':
       return authCookieHelp();
     case 'auth.cookie.export':
@@ -4836,9 +5508,6 @@ async function dispatch(method, params) {
       throw new Error('QQ 音乐插件不支持手机号或短信验证码登录，请使用扫码或 Cookie 登录');
 
     // 未声明能力对应的只读空结构（宿主隐藏入口；直接调用也不伪造数据）
-    case 'user.follows':
-    case 'user.subscribedArtists':
-    case 'user.subscribedAlbums':
     case 'podcast.recommend':
     case 'podcast.episodes':
     case 'podcast.subscribed':
