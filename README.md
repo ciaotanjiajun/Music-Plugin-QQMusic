@@ -29,7 +29,7 @@
 
 - **免登录可用 + 可选账号登录**：无需账号即可搜索曲目 / 歌手 / 专辑、查看曲目详情、取流播放免费歌曲、获取行级歌词与翻译、浏览热门歌单 / 推荐歌单 / 每日推荐 / 排行榜、收听私人 FM、查看歌手与专辑、查看和发表评论、播放 MV；账号登录支持 **Cookie 登录** 与 **微信扫码登录**，均先校验登录态有效后再落盘 `state.json`，登出清理凭证。Cookie 登录要求整串 Cookie 同时包含 `uin` 与 `qm_keyst` 或 `qqmusic_key`；`auth.cookie.help` 返回获取步骤，`auth.cookie.export` 在已登录时导出可重新登录的完整 Cookie，未登录返回明确错误。手机号 / 短信验证码登录没有稳定公开 Web 接口，未实现也未在 `@capabilities` 中声明。
 - **扫码登录说明**：`auth.qr.create` / `auth.qr.poll` 由插件向 QQ音乐网页登录所用的微信开放平台二维码接口申请二维码，返回可直接编码渲染的确认链接；用户使用微信扫码确认后在插件内换取 QQ音乐登录凭证并校验落盘。受宿主二维码组件与网络层限制，暂不能渲染 QQ 原生 PNG 二维码，因此宿主登录页若固定显示「请使用 QQ音乐 App 扫码登录」，实际请使用微信扫码。
-- **在线搜索**：歌曲搜索走 `client_search_cp`「`cr=1&new_json=1`」，返回带封面、时长、歌手与专辑 ID 的完整曲目；歌手与专辑独立检索，支持分页；`search.users` / `search.playlists` / `search.podcastShows` 返回空分页结构，不伪造数据。
+- **在线搜索**：`search.tracks` / `search.artists` / `search.albums` 通过 `music.search.SearchCgiService` 请求，优先 `DoSearchForQQMusicMobile` 并兼容 `DoSearchForQQMusicDesktop` 响应回退；分别映射 `item_song`、`singer`、`item_album`，返回带封面、时长、歌手与专辑 ID 的完整曲目、歌手与专辑。分页按 `offset` / `limit` 换算页码并支持任意偏移，`total` 取自响应 `meta.sum`，`hasMore` 按已消费条数与 `total` 计算；匿名搜索遇到 QIMEI36 空页会更换 QIMEI36 重试，IP 限流（业务码 2001）返回明确可读错误并提示稍后重试或登录，登录态下 `comm.uid` 与 Cookie 数字 uin 保持一致以使用账号配额；`search.users` / `search.playlists` / `search.podcastShows` 返回空分页结构，不伪造数据。
 - **曲目详情**：`track.detail` 通过 `fcg_play_single_song.fcg` 批量拉取完整曲目信息，失败时仅对小批量走 `music.pf_song_detail_svr/get_song_detail_yqq` 后备；缺失的曲目跳过，不阻塞其余结果。
 - **播放取流**：`stream.resolve` 按音质优先级「`br>=999000` 且有无损资源时 `F000` 无损 → `M800` 320k → `M500` 128k → `C400` AAC；`br>=320000` 时 `M800` → `M500` → `C400`；否则 `M500` → `C400`」逐个请求 `vkey.GetVkeyServer/CgiGetVkey`，拿到非空 `purl` 立即返回 `{ "<id>": { url, headers } }`，自动附带 `User-Agent` 与 `Referer: https://y.qq.com/`。`filename` 使用曲目真实 `file.media_mid`（旧榜单接口缺失时补查完整详情），避免拿到不可播地址。
 - **版权 / VIP 失败提示**：不绕过付费、会员或 DRM 限制。未登录遇到 VIP / 付费歌曲提示「该歌曲为 VIP/付费歌曲，请先登录 QQ 音乐账号后再试」；已登录但无权益提示「该歌曲受版权或会员权益限制，当前账号暂无播放权限（需 VIP 或购买）」；其余受版权或暂不提供播放的歌曲返回可读错误，而不是空地址。
@@ -51,7 +51,7 @@
 
 | 能力 | 协议方法 | 状态 | 说明 |
 |---|---|---|---|
-| 搜索 | `search.tracks`、`search.artists`、`search.albums` | ✅ 已实现 | 支持分页；`search.users` / `search.playlists` / `search.podcastShows` 返回空结构 |
+| 搜索 | `search.tracks`、`search.artists`、`search.albums` | ✅ 已实现 | 走 `music.search.SearchCgiService`（Mobile 为主、Desktop 兼容回退），支持任意 `offset` 分页与 `total` / `hasMore`；`search.users` / `search.playlists` / `search.podcastShows` 返回空结构 |
 | 曲目 | `track.detail` | ✅ 已实现 | 批量获取完整曲目 DTO（含封面、时长、歌手 / 专辑 ID、标签、MV ID） |
 | 取流 | `stream.resolve` | ✅ 已实现 | 按音质优先级降级；VIP / 版权限制返回可读错误，不绕过付费或 DRM |
 | 歌词 | `lyric.get` | ✅ 已实现 | 行级 LRC + 翻译 + 按 `withRomaji` 返回的音译 LRC（QRC 纯 JS 解密并转行级时间轴）；详情重查、空响应无 Cookie 重试、备用接口、设备日志与明确错误文案；`yrc / ytlrc / yromalrc` 恒为空串 |
@@ -112,6 +112,7 @@
 
 ### 版本说明
 
+- **`2026.12.24.5`**：搜索链路迁移到 `music.search.SearchCgiService`（`DoSearchForQQMusicMobile` 为主，`DoSearchForQQMusicDesktop` 兼容回退），替换已返回 HTTP 500 空响应的 `client_search_cp`；完整映射歌曲 `item_song`、歌手 `singer`、专辑 `item_album` 字段，支持任意 `offset` 分页、`meta.sum` 总数与 `hasMore`，QIMEI36 空页自动重试、2001 限流给出明确错误，登录态复用 Cookie 数字 uin 走账号配额。同步复核歌词、曲目详情、推荐歌单 / 每日推荐 / 私人 FM、热门歌单 / 歌单详情、排行榜、歌手 / 专辑 / 评论 / MV、二维码登录与未登录错误路径；账号歌单、喜欢、红心等需要有效登录 Cookie 的成功路径仍以宿主真实账号返回为准。覆盖真实响应字段解析、分页、桌面端回退、空页重试、2001 限流与网络失败分支验证。
 - **`2026.12.24.4`**：补全社交关系与收藏能力，`@capabilities` 增加 `user.follows`、`user.followers`。`user.follows` 通过 `music.concern.RelationList/GetFollowSingerList` 与 `GetFollowUserList` 拉取关注歌手和关注用户，结合旧主页分项计数换算分页，按 id / mid / EncUin 去重保序合并，返回真实 `SourceUserInfo`；`user.followers` 使用 `GetFansList` 返回真实粉丝列表（旧 `friend_follow_or_listen_list.fcg` 已返回 HTTP 404，不再使用）；`user.subscribedArtists` 返回真实关注歌手（`SourceArtist`），`user.subscribedAlbums` 优先走 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2` 并支持旧收藏专辑接口回退（`SourceAlbum`）；未登录、Cookie 失效、网络失败、解析失败与隐私锁定均抛出明确错误，只有接口成功且确实为空才返回 `[]`；`user.events` 没有可靠公开接口，未声明能力并抛出明确不支持错误。新增 `qq_social_test.js` 覆盖关注 11 条合并分页、粉丝 4 条、收藏歌手 / 专辑、空态与全部错误分支。
 - **`2026.12.24.3`**：补齐账号资料、等级与最近在听，`@capabilities` 增加 `user`。`auth.account` 支持解析 `GetLoginUserInfo` 的 `data.info` 昵称 / 头像 / VIP / QQ 号与音乐 UID，缺昵称时用基础资料与旧主页接口兜底，已缓存昵称不被默认文案覆盖；实现 `user.detail`（真实签名、关注、粉丝、动态、听歌量、生日毫秒、6 位省市区、最近在听可播歌曲）与 `user.level`（真实等级、听歌量、升级进度、下一等级阈值）。最近在听最多返回 30 首，按歌曲 id 去重并保持最近播放顺序；接口失败、未登录或无记录时返回空数组并写日志，不使 `user.detail` 整体失败；无法获取的等级字段使用真实 0 并记录降级日志。日志不输出 Cookie、key 或响应正文。
 - **`2026.12.24.2`**：保留 QRC 音译歌词解密功能，修正错误未来版本号并统一使用发布当天日期 `2026.12.24`。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
@@ -131,7 +132,7 @@
 - **取流与音质限制**：能否播放及最高音质取决于歌曲版权、地区、账号登录态与会员权益；匿名只能播放免费歌曲的标准音质，VIP / 付费歌曲会返回可读错误而不会绕过限制。取流 URL 由 QQ音乐动态签发并带时效，需使用 `stream.resolve` 返回的 `headers`（`User-Agent`、`Referer`）播放。
 - **每日推荐与匿名可用性**：`recommend.daily` 声明 `recommend.public` 与 `recommend.daily`，匿名也可获取推荐流歌曲，免费可播曲目优先排列；登录后随账号个性化。每日推荐内容与歌单可用性由 QQ音乐接口决定，接口调整时可能变化；没有结果时返回明确错误，不伪造数据。
 - **专辑 / 歌手 / 榜单字段**：榜单 `updateFrequency` 暂为空字符串（列表接口不下发，避免编造更新频率）；部分热门歌单接口不返回创建者昵称时 `creatorName` 为空字符串。
-- **平台接口变动**：使用 QQ音乐公开网页接口（`c.y.qq.com` / `u.y.qq.com` / `y.gtimg.cn` / `open.weixin.qq.com`），不保证接口长期稳定；接口变更时可能需要更新插件版本适配。
+- **平台接口变动**：使用 QQ音乐公开网页接口（`c.y.qq.com` / `u.y.qq.com` / `y.gtimg.cn` / `open.weixin.qq.com`），不保证接口长期稳定；接口变更时可能需要更新插件版本适配。匿名搜索按 IP 限流，短时间高频请求超限时 `music.search.SearchCgiService` 返回业务码 `2001`，插件会给出「稍后重试或登录」的明确错误；登录态下搜索使用 Cookie 数字 uin 走账号配额，但账号配额与接口可用性仍由 QQ音乐决定。
 - **宿主登记**：主程序 `official_plugins.json` 需由软件会话加入 `qqmusic` 条目后，官方插件卡片才可直接发现与一键安装；本仓库不改主程序。宿主登录页固定文案与登录态 Cookie 名判断也由主程序控制，本插件只按协议返回二维码链接与 Cookie 登录结果。
 
 ## 免责声明

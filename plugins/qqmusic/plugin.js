@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.24.4
+ * @version 2026.12.24.5
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.24.4';
+const PLUGIN_VERSION = '2026.12.24.5';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -43,7 +43,6 @@ const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 const REFERER = 'https://y.qq.com/';
 const STREAM_BASE = 'https://ws6.stream.qqmusic.qq.com/';
 const MUSICU_URL = 'https://u.y.qq.com/cgi-bin/musicu.fcg';
-const SEARCH_URL = 'https://c.y.qq.com/soso/fcgi-bin/client_search_cp';
 const SONG_DETAIL_URL = 'https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg';
 
 // 榜单伪歌单 ID：2000000000 + topid。topid 仅 1..99999，与真实 QQ 音乐歌单 ID（10 位）隔离。
@@ -1352,122 +1351,242 @@ async function ensureFullTrack(id) {
 }
 
 // ---------------------------------------------------------------------------
-// 搜索
+// 搜索（music.search.SearchCgiService：移动端响应为主，桌面端响应兼容回退）
 // ---------------------------------------------------------------------------
 
+let searchDeviceUid = '';
+function makeSearchComm() {
+  if (!searchDeviceUid) searchDeviceUid = String(1000000000 + Math.floor(Math.random() * 8999999999));
+  let qimei = '';
+  while (qimei.length < 36) qimei += Math.floor(Math.random() * 16).toString(16);
+  const uin = hasLoginCookie() ? currentUin() : '';
+  return {
+    cv: 13020508,
+    v: 13020508,
+    QIMEI36: qimei.slice(0, 36),
+    ct: '11',
+    tmeAppID: 'qqmusic',
+    format: 'json',
+    inCharset: 'utf-8',
+    outCharset: 'utf-8',
+    // 登录态下 comm.uid 与 Cookie 的数字 uin 保持一致，搜索走账号配额；匿名时使用固定随机设备 uid。
+    uid: uin || searchDeviceUid,
+    platform: 'yqq.json',
+    needNewCode: 1,
+    notice: 0,
+    uin: uin || '0',
+  };
+}
+function searchWait(ms) {
+  return new Promise(function (resolve) {
+    let done = false;
+    function finish() {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    }
+    try {
+      if (typeof setTimeout === 'function') {
+        setTimeout(finish, ms);
+        return;
+      }
+    } catch (e) {}
+    finish();
+  });
+}
+function searchKindInfo(kind) {
+  if (kind === 'tracks') return { type: 0, label: '搜索歌曲' };
+  if (kind === 'artists') return { type: 1, label: '搜索歌手' };
+  return { type: 2, label: '搜索专辑' };
+}
+function searchBizError(code, mod, fallbackMsg) {
+  const err = new Error('');
+  err.code = code;
+  if (code === 2001) {
+    err.searchBlocked = true;
+    err.message = '当前搜索请求过于频繁，请稍后重试或登录 QQ 音乐账号（错误码 2001）';
+  } else {
+    err.message = moduleMessage(mod) || toStr(fallbackMsg) || ('错误码 ' + code);
+  }
+  return err;
+}
+function normalizeSearchPage(j, kind, page, limit) {
+  const topCode = toInt(asMap(j).code, 0);
+  const mod = asMap(j.req_0 || j.req);
+  const data = asMap(mod.data);
+  if (topCode !== 0) throw searchBizError(topCode, mod, j.msg || j.message);
+  const modCode = mod.code !== undefined ? toInt(mod.code, 0) : 0;
+  if (modCode !== 0) throw searchBizError(modCode, mod, '');
+  const dataCode = data.code !== undefined ? toInt(data.code, 0) : 0;
+  if (dataCode !== 0) throw searchBizError(dataCode, mod, data.msg);
+  const body = asMap(data.body);
+  const meta = asMap(data.meta);
+  let list = [];
+  if (kind === 'tracks') {
+    list = asList(body.item_song);
+    if (!list.length) list = asList(asMap(body.song).list);
+  } else if (kind === 'artists') {
+    if (Array.isArray(body.singer)) list = body.singer;
+    else list = asList(asMap(body.singer).list);
+  } else {
+    list = asList(body.item_album);
+    if (!list.length) list = asList(asMap(body.album).list);
+  }
+  const sumRaw = toInt(meta.sum, -1);
+  const total = sumRaw >= 0 ? sumRaw : (list.length > 0 ? (page - 1) * limit + list.length : 0);
+  return { list: list, total: total, meta: meta };
+}
+async function searchMusicuCall(kind, q, page, limit, method) {
+  const info = searchKindInfo(kind);
+  const payload = {
+    comm: makeSearchComm(),
+    req_0: {
+      module: 'music.search.SearchCgiService',
+      method: method,
+      param: {
+        num_per_page: limit,
+        page_num: page,
+        query: q,
+        search_type: info.type,
+        highlight: 1,
+        grp: 1,
+      },
+    },
+  };
+  try {
+    const j = await musicu(payload, { what: '搜索接口' });
+    return normalizeSearchPage(j, kind, page, limit);
+  } catch (e) {
+    const wrapped = new Error(info.label + '失败：' + msgOf(e));
+    if (e && e.code !== undefined) wrapped.code = e.code;
+    if (e && e.searchBlocked) wrapped.searchBlocked = true;
+    throw wrapped;
+  }
+}
+async function fetchSearchPage(kind, q, page, limit) {
+  const info = searchKindInfo(kind);
+  let mobileEmpty = null;
+  let mobileError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const r = await searchMusicuCall(kind, q, page, limit, 'DoSearchForQQMusicMobile');
+      if (r.list.length > 0) return r;
+      // 有效响应但没有结果：可能是搜索风控按 QIMEI36 返回的空页，更换 QIMEI36 重试。
+      mobileEmpty = r;
+    } catch (e) {
+      mobileError = e;
+      hostLog('search.mobile failed kind=' + kind + ' page=' + page + ' attempt=' + (attempt + 1) + ': ' + msgOf(e));
+      break;
+    }
+    if (attempt < 2) {
+      hostLog('search.mobile empty kind=' + kind + ' page=' + page + ' attempt=' + (attempt + 1) + '，更换 QIMEI36 重试');
+      await searchWait(350 + attempt * 350);
+    }
+  }
+  // 移动端返回有效空结果时仍尝试桌面端；桌面端失败只记日志，不覆盖移动端的空结果。
+  try {
+    const desktop = await searchMusicuCall(kind, q, page, limit, 'DoSearchForQQMusicDesktop');
+    if (desktop.list.length > 0) return desktop;
+    if (!mobileEmpty) return desktop;
+  } catch (e) {
+    hostLog('search.desktop fallback failed kind=' + kind + ' page=' + page + ': ' + msgOf(e));
+    if (!mobileEmpty && mobileError) throw mobileError;
+  }
+  if (mobileEmpty) return mobileEmpty;
+  if (mobileError) throw mobileError;
+  throw new Error(info.label + '失败：未返回有效数据');
+}
+function mapSearchArtist(raw) {
+  const m = asMap(raw);
+  const id = toInt(m.singerID !== undefined ? m.singerID : (m.id !== undefined ? m.id : m.singerId), 0);
+  const name = cleanText(toStr(m.singerName || m.name));
+  if (id <= 0 || !name) return null;
+  const mid = toStr(m.singerMID || m.singerMid || m.mid);
+  let avatarUrl = fixUrl(m.singerPic || m.pic || m.avatar || m.iconurl);
+  if (!avatarUrl && mid) avatarUrl = avatarFromSingerMid(mid);
+  return {
+    id: id,
+    name: name,
+    avatarUrl: avatarUrl,
+    briefDesc: cleanText(toStr(m.briefDesc || m.desc || m.description)),
+    albumCount: toInt(m.albumNum !== undefined ? m.albumNum : m.albumCount, 0),
+    mvCount: toInt(m.mvNum !== undefined ? m.mvNum : m.mvCount, 0),
+  };
+}
+function mapSearchAlbum(raw) {
+  const m = asMap(raw);
+  const id = toInt(m.albumID !== undefined ? m.albumID : (m.id !== undefined ? m.id : m.albumId), 0);
+  const mid = toStr(m.albumMid || m.albummid || m.mid);
+  const name = cleanText(toStr(m.albumName || m.name || m.title));
+  if (id <= 0 || !name) return null;
+  let artistName = '';
+  const singerList = asList(m.singer_list || m.singers);
+  const names = [];
+  for (let i = 0; i < singerList.length; i++) {
+    const nm = cleanText(toStr(asMap(singerList[i]).name));
+    if (nm && names.indexOf(nm) < 0) names.push(nm);
+  }
+  if (names.length) artistName = names.join(' / ');
+  if (!artistName) artistName = cleanText(toStr(m.singerName || m.singer || m.artistName));
+  const publishRaw = m.publicTime !== undefined ? m.publicTime
+    : (m.publishTime !== undefined ? m.publishTime
+      : (m.publish_date !== undefined ? m.publish_date : m.publishDate));
+  return {
+    id: id,
+    name: name,
+    coverUrl: coverFromAlbumMid(mid) || fixUrl(m.albumPic || m.pic || m.cover || m.coverUrl),
+    artistName: artistName,
+    publishTimeMs: parseDateMs(publishRaw),
+  };
+}
+async function searchPage(kind, params) {
+  const p = asMap(params);
+  const q = toStr(p.q);
+  const limit = clampInt(p.limit, 1, 50, 30);
+  const offset = Math.max(0, toInt(p.offset, 0));
+  if (!q) return pageResult([], 0, false);
+  const page = Math.floor(offset / limit) + 1;
+  const skip = offset % limit;
+  const first = await fetchSearchPage(kind, q, page, limit);
+  let total = first.total;
+  if (!first.list.length) return pageResult([], total, false);
+  let rawList = first.list.slice(skip);
+  let lastPage = page;
+  let guard = 0;
+  while (rawList.length < limit && offset + rawList.length < total && guard < 5) {
+    const next = await fetchSearchPage(kind, q, lastPage + 1, limit);
+    if (!next.list.length) break;
+    rawList = rawList.concat(next.list);
+    if (next.total > total) total = next.total;
+    lastPage++;
+    guard++;
+  }
+  rawList = rawList.slice(0, limit);
+  const items = [];
+  for (let i = 0; i < rawList.length; i++) {
+    if (kind === 'tracks') {
+      const s = songFromTrack(rawList[i]);
+      if (s.id > 0) items.push(s);
+    } else if (kind === 'artists') {
+      const a = mapSearchArtist(rawList[i]);
+      if (a) items.push(a);
+    } else {
+      const al = mapSearchAlbum(rawList[i]);
+      if (al) items.push(al);
+    }
+  }
+  const consumed = rawList.length;
+  return pageResult(items, total, consumed > 0 && offset + consumed < total);
+}
 async function searchTracks(params) {
-  const p = asMap(params);
-  const q = toStr(p.q);
-  const limit = clampInt(p.limit, 1, 50, 30);
-  const offset = Math.max(0, toInt(p.offset, 0));
-  if (!q) return pageResult([], 0, false);
-  const page = Math.floor(offset / limit) + 1;
-  const url = SEARCH_URL + '?' + buildQuery({
-    p: page,
-    n: limit,
-    w: q,
-    format: 'json',
-    cr: 1,
-    new_json: 1,
-    t: 0,
-    g_tk: 5381,
-  });
-  const j = await httpGetJson(url, { what: '搜索歌曲' });
-  if (toInt(j.code, 0) !== 0) {
-    throw new Error('搜索歌曲失败：' + (toStr(j.message || j.msg) || ('错误码 ' + toInt(j.code, -1))));
-  }
-  const song = asMap(asMap(j.data).song);
-  const rawList = asList(song.list);
-  const total = toInt(song.totalnum, rawList.length);
-  const items = [];
-  for (let i = 0; i < rawList.length; i++) {
-    const s = songFromTrack(rawList[i]);
-    if (s.id > 0) items.push(s);
-  }
-  return pageResult(items, total, offset + rawList.length < total && rawList.length > 0);
+  return await searchPage('tracks', params);
 }
-
 async function searchArtists(params) {
-  const p = asMap(params);
-  const q = toStr(p.q);
-  const limit = clampInt(p.limit, 1, 50, 30);
-  const offset = Math.max(0, toInt(p.offset, 0));
-  if (!q) return pageResult([], 0, false);
-  const page = Math.floor(offset / limit) + 1;
-  const url = SEARCH_URL + '?' + buildQuery({
-    p: page,
-    n: limit,
-    w: q,
-    format: 'json',
-    cr: 1,
-    new_json: 1,
-    t: 9,
-    g_tk: 5381,
-  });
-  const j = await httpGetJson(url, { what: '搜索歌手' });
-  if (toInt(j.code, 0) !== 0) {
-    throw new Error('搜索歌手失败：' + (toStr(j.message || j.msg) || ('错误码 ' + toInt(j.code, -1))));
-  }
-  const singer = asMap(asMap(j.data).singer);
-  const rawList = asList(singer.list);
-  const total = toInt(singer.totalnum, rawList.length);
-  const items = [];
-  for (let i = 0; i < rawList.length; i++) {
-    const m = asMap(rawList[i]);
-    const id = toInt(m.singerID !== undefined ? m.singerID : m.id, 0);
-    const name = cleanText(toStr(m.singerName || m.name));
-    if (id <= 0 || !name) continue;
-    items.push({
-      id: id,
-      name: name,
-      avatarUrl: fixUrl(m.singerPic || m.pic),
-      briefDesc: '',
-      albumCount: toInt(m.albumNum, 0),
-      mvCount: toInt(m.mvNum, 0),
-    });
-  }
-  return pageResult(items, total, offset + rawList.length < total && rawList.length > 0);
+  return await searchPage('artists', params);
 }
-
 async function searchAlbums(params) {
-  const p = asMap(params);
-  const q = toStr(p.q);
-  const limit = clampInt(p.limit, 1, 50, 30);
-  const offset = Math.max(0, toInt(p.offset, 0));
-  if (!q) return pageResult([], 0, false);
-  const page = Math.floor(offset / limit) + 1;
-  const url = SEARCH_URL + '?' + buildQuery({
-    p: page,
-    n: limit,
-    w: q,
-    format: 'json',
-    cr: 1,
-    new_json: 1,
-    t: 8,
-    g_tk: 5381,
-  });
-  const j = await httpGetJson(url, { what: '搜索专辑' });
-  if (toInt(j.code, 0) !== 0) {
-    throw new Error('搜索专辑失败：' + (toStr(j.message || j.msg) || ('错误码 ' + toInt(j.code, -1))));
-  }
-  const album = asMap(asMap(j.data).album);
-  const rawList = asList(album.list);
-  const total = toInt(album.totalnum, rawList.length);
-  const items = [];
-  for (let i = 0; i < rawList.length; i++) {
-    const m = asMap(rawList[i]);
-    const id = toInt(m.albumID !== undefined ? m.albumID : m.id, 0);
-    const name = cleanText(toStr(m.albumName || m.name));
-    if (id <= 0 || !name) continue;
-    items.push({
-      id: id,
-      name: name,
-      coverUrl: fixUrl(m.albumPic || m.pic) || coverFromAlbumMid(m.albumMid),
-      artistName: cleanText(toStr(m.singerName || m.singer)),
-      publishTimeMs: parseDateMs(m.publicTime || m.publishTime),
-    });
-  }
-  return pageResult(items, total, offset + rawList.length < total && rawList.length > 0);
+  return await searchPage('albums', params);
 }
 
 // ---------------------------------------------------------------------------
