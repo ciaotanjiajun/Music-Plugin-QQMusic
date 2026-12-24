@@ -1,4 +1,4 @@
-# Publish QQ Music plugin (stable Latest / test Pre-release) - trigger 2026.12.24.3
+# Publish QQ Music plugin (stable Latest / test Pre-release) - trigger 2026.12.24.4
 name: Publish QQ Music plugin
 
 on:
@@ -107,7 +107,7 @@ jobs:
             }
             const caps = Array.isArray(hs.capabilities) ? hs.capabilities.join(',') : '';
             if (caps !== fields.capabilities) fail('handshake capabilities != @capabilities');
-            const allowedCaps = ['search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public', 'recommend.daily', 'fm', 'playlist', 'artist', 'album', 'chart', 'mv', 'comment', 'auth', 'auth.cookie', 'auth.qr', 'user'];
+            const allowedCaps = ['search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public', 'recommend.daily', 'fm', 'playlist', 'artist', 'album', 'chart', 'mv', 'comment', 'auth', 'auth.cookie', 'auth.qr', 'user', 'user.follows', 'user.followers'];
             const declared = caps ? caps.split(',') : [];
             for (const cap of declared) {
               if (allowedCaps.indexOf(cap) < 0) fail('capability declared but not implemented/supported: ' + cap);
@@ -140,7 +140,6 @@ jobs:
             if [ "$pre_flag" = "true" ]; then
               gh release edit "$tag" --prerelease --title "QQ音乐插件 $v" --notes "$notes" >/dev/null
             else
-              # 正式版：确保非 Pre-release 且重新标为 Latest。
               gh release edit "$tag" --prerelease=false --latest --title "QQ音乐插件 $v" --notes "$notes" >/dev/null
             fi
           else
