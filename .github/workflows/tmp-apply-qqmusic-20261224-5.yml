@@ -1,0 +1,43 @@
+name: Temp apply QQMusic 2026.12.24.5
+
+on:
+  push:
+    paths:
+      - '.github/workflows/tmp-apply-qqmusic-20261224-5.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download verified files and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 'https://aka.doubaocdn.com/s/SzXI9npoeE' -o plugins/qqmusic/plugin.js
+          curl -fsSL --retry 3 --retry-delay 2 'https://aka.doubaocdn.com/s/HTuCUUcFIe' -o README.md
+          echo 'e5e0d14525388ddc7c18e712d94fff848a6c07ce5bc8035f4b80ec3c3d442938  plugins/qqmusic/plugin.js' | sha256sum -c -
+          echo '4ab009fe647ec3a173a9252afd5aed4ecb933ecc4ef63a498ad40789f3d3f0ae  README.md' | sha256sum -c -
+          node --check plugins/qqmusic/plugin.js
+          v=$(sed -n 's/^ \* @version //p' plugins/qqmusic/plugin.js | head -n 1 | tr -d '\r')
+          test "$v" = '2026.12.24.5'
+          grep -q "^const PLUGIN_VERSION = '2026.12.24.5';$" plugins/qqmusic/plugin.js
+          if grep -nE '测试版|正式版|正式版本|测试渠道|稳定版|双通道|测试通道|稳定通道' README.md plugins/qqmusic/plugin.js; then
+            echo '::error::banned release wording remains' >&2
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add plugins/qqmusic/plugin.js README.md
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'fix(qqmusic): migrate search to musicu 2026.12.24.5'
+          git push origin HEAD:main
