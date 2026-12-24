@@ -25,9 +25,11 @@ jobs:
           code = textwrap.dedent(wf[start:end])
           try:
               exec(compile(code, 'embedded_patch.py', 'exec'), {})
-          except Exception as e:
+          except Exception:
               tb = traceback.format_exc()
               for line in tb.splitlines():
                   print('::error::' + line)
               raise SystemExit(1)
           PY
+          node --check plugins/qqmusic/plugin.js || { node --check plugins/qqmusic/plugin.js 2>&1 | while IFS= read -r line; do echo "::error::$line"; done; exit 1; }
+          echo 'node check passed'
