@@ -6,7 +6,7 @@
  * @version 2026.12.24.3
  * @author ciaotanjiajun
  * @description QQ音乐在线源
- * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js
  */
 'use strict';
@@ -34,6 +34,7 @@ const CAPABILITIES = [
   'auth',
   'auth.cookie',
   'auth.qr',
+  'user',
 ];
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -4291,24 +4292,17 @@ async function fetchRecentListen(candidateJar, limit) {
   const nested = asMap(inner.data);
   const rowsRaw = nested.songList || inner.songList || inner.songlist || nested.songlist || nested.list || inner.list;
   const rows = Array.isArray(rowsRaw) ? rowsRaw : [];
-  const max = Math.max(1, Math.min(50, toInt(limit, 20) || 20));
-  const items = [];
+  const max = Math.max(1, Math.min(50, toInt(limit, 30) || 30));
+  const songs = [];
   const seen = {};
-  for (let i = 0; i < rows.length; i++) {
+  for (let i = 0; i < rows.length && songs.length < max; i++) {
     const row = asMap(rows[i]);
     const track = qqFirstMap(row.track, row.songInfo, row.song, row);
     const song = songFromTrack(track);
     if (!song || !song.id || seen[song.id]) continue;
     seen[song.id] = true;
-    const lastTime = toInt(row.lastTime !== undefined ? row.lastTime : (row.last_time !== undefined ? row.last_time : row.updateTime), 0);
-    items.push({ song: song, lastTime: lastTime, order: i });
+    songs.push(song);
   }
-  items.sort(function (a, b) {
-    if (b.lastTime !== a.lastTime) return b.lastTime - a.lastTime;
-    return a.order - b.order;
-  });
-  const songs = [];
-  for (let i = 0; i < items.length && songs.length < max; i++) songs.push(items[i].song);
   return { ok: true, code: innerCode, songs: songs, count: rows.length };
 }
 
@@ -4387,10 +4381,23 @@ async function qqSafeProfileCall(name, fn) {
 }
 
 async function fetchProfileBundle(opts) {
-  requireLoginCookie('获取 QQ 音乐账号资料');
   const o = asMap(opts);
   const jar = cookieJar;
   const uin = currentUin();
+  if (!hasLoginCookie()) {
+    hostLog('profile.skip not_logged_in');
+    return {
+      login: { ok: false, message: '未登录' },
+      legacy: { ok: false, message: '未登录' },
+      baseinfo: { ok: false, message: '未登录' },
+      homepage: { ok: false, message: '未登录' },
+      report: { ok: false, message: '未登录' },
+      power: { ok: false, message: '未登录' },
+      recent: { ok: false, message: '未登录' },
+      uin: uin,
+      notLoggedIn: true,
+    };
+  }
   let login = { ok: false, message: '登录接口返回空数据' };
   try {
     login = await qqRequestUserInfo(jar);
@@ -4415,7 +4422,7 @@ async function fetchProfileBundle(opts) {
     safeCall('homepage', function () { return fetchHomepageHeader(jar, euin); }),
     euin ? safeCall('report', function () { return fetchProfileReport(jar, euin); }) : Promise.resolve({ ok: false, message: '缺少加密 UIN' }),
     o.needPower === false ? Promise.resolve({ ok: false, message: '未请求等级' }) : safeCall('power', function () { return fetchSoundPower(jar); }),
-    o.needRecent === false ? Promise.resolve({ ok: false, message: '未请求最近在听' }) : safeCall('recent', function () { return fetchRecentListen(jar, 20); }),
+    o.needRecent === false ? Promise.resolve({ ok: false, message: '未请求最近在听' }) : safeCall('recent', function () { return fetchRecentListen(jar, 30); }),
   ];
   const results = await Promise.all(calls);
   return {
@@ -4473,43 +4480,54 @@ function qqBundleErrorSummary(bundle) {
   return parts.join('；') || '接口返回为空';
 }
 
+function emptyUserDetail(extra) {
+  return Object.assign({
+    userId: 0,
+    nickname: '',
+    avatarUrl: '',
+    signature: '',
+    follows: 0,
+    followeds: 0,
+    eventCount: 0,
+    listenSongs: 0,
+    birthdayMs: 0,
+    province: 0,
+    city: 0,
+    recentSongs: [],
+  }, asMap(extra));
+}
+
 async function userDetail(params) {
   const p = asMap(params);
+  if (!hasLoginCookie()) {
+    hostLog('profile.detail skip=not_logged_in');
+    hostLog('profile.recent skip=not_logged_in');
+    return emptyUserDetail();
+  }
   const bundle = await fetchProfileBundle({ needRecent: true, needPower: true });
-  if (bundle.login && bundle.login.invalid) throw new Error('QQ 音乐登录已失效，请重新登录');
+  if (bundle.notLoggedIn || (bundle.login && bundle.login.invalid)) {
+    hostLog('profile.detail skip=' + (bundle.notLoggedIn ? 'not_logged_in' : 'invalid_login'));
+    hostLog('profile.recent skip=' + (bundle.notLoggedIn ? 'not_logged_in' : 'invalid_login'));
+    return emptyUserDetail();
+  }
   const profileOrder = ['login', 'baseinfo', 'legacy', 'homepage', 'report'];
-  const identity = qqMergeField(bundle, 'nickname', profileOrder) ||
-    qqMergeField(bundle, 'qqUin', ['login', 'legacy', 'baseinfo']) ||
-    (account && account.nickname);
-  if (!identity) {
-    throw new Error('获取 QQ 音乐账号资料失败：' + qqBundleErrorSummary(bundle));
-  }
-  const legacyOk = bundle.legacy && bundle.legacy.ok;
-  const homeOk = bundle.homepage && bundle.homepage.ok;
-  if (!legacyOk && !homeOk) {
-    throw new Error('获取 QQ 音乐账号资料失败：' + qqBundleErrorSummary(bundle));
-  }
-  const hasCounts = (legacyOk && (bundle.legacy.fields.follows !== undefined || bundle.legacy.fields.followeds !== undefined)) ||
-    (homeOk && (bundle.homepage.fields.follows !== undefined || bundle.homepage.fields.followeds !== undefined));
-  if (!hasCounts) {
-    throw new Error('获取 QQ 音乐账号资料失败：资料接口未返回关注 / 粉丝数据');
-  }
-  if (!bundle.recent || !bundle.recent.ok) {
-    throw new Error('获取最近在听失败：' + ((bundle.recent && bundle.recent.message) || '接口返回为空'));
-  }
-  const listenSongs = qqResolveListenSongs(bundle);
-  if (listenSongs === undefined) {
-    throw new Error('获取 QQ 音乐账号资料失败：接口未返回听歌量');
-  }
   let userId = toInt(toStr(p.uid).replace(/\D+/g, ''), 0);
   if (!userId) {
     const uidStr = qqMergeField(bundle, 'qqUin', ['login', 'legacy', 'baseinfo']) || bundle.uin || (account && account.userId) || '';
     userId = toInt(toStr(uidStr).replace(/\D+/g, ''), 0);
   }
   const nickname = qqMergeField(bundle, 'nickname', profileOrder) ||
-    (account && account.nickname) || '';
+    (account && account.nickname && account.nickname !== 'QQ音乐用户' ? account.nickname : '') || '';
   const avatarUrl = qqMergeField(bundle, 'avatarUrl', profileOrder) ||
     (account && account.avatarUrl) || '';
+  if (!userId && !nickname && !avatarUrl) {
+    hostLog('profile.detail degraded reason=empty_profile ' + qqBundleErrorSummary(bundle));
+    hostLog('profile.recent empty reason=empty_profile');
+    return emptyUserDetail();
+  }
+  const legacyOk = bundle.legacy && bundle.legacy.ok;
+  const homeOk = bundle.homepage && bundle.homepage.ok;
+  if (!legacyOk && !homeOk) hostLog('profile.detail degraded counts_unavailable');
   const signature = qqMergeField(bundle, 'signature', ['login', 'report', 'legacy', 'baseinfo', 'homepage']) || '';
   const follows = qqMergeField(bundle, 'follows', ['legacy', 'homepage']) || 0;
   const followeds = qqMergeField(bundle, 'followeds', ['legacy', 'homepage']) || 0;
@@ -4517,7 +4535,14 @@ async function userDetail(params) {
   const birthdayMs = qqMergeField(bundle, 'birthdayMs', ['login', 'baseinfo', 'legacy', 'homepage']) || 0;
   const province = qqMergeField(bundle, 'province', ['login', 'baseinfo', 'legacy', 'homepage']) || 0;
   const city = qqMergeField(bundle, 'city', ['login', 'baseinfo', 'legacy', 'homepage']) || 0;
-  const recentSongs = bundle.recent.songs || [];
+  let recentSongs = [];
+  if (bundle.recent && bundle.recent.ok) {
+    recentSongs = Array.isArray(bundle.recent.songs) ? bundle.recent.songs : [];
+    hostLog('profile.recent mapped=' + recentSongs.length + ' rows=' + toInt(bundle.recent.count, 0));
+    if (!recentSongs.length) hostLog('profile.recent empty reason=no_records');
+  } else {
+    hostLog('profile.recent empty reason=' + qqShortMsg((bundle.recent && bundle.recent.message) || 'request_failed'));
+  }
   return {
     userId: userId,
     nickname: nickname,
@@ -4526,7 +4551,7 @@ async function userDetail(params) {
     follows: follows,
     followeds: followeds,
     eventCount: eventCount,
-    listenSongs: listenSongs,
+    listenSongs: toInt(qqResolveListenSongs(bundle), 0),
     birthdayMs: birthdayMs,
     province: province,
     city: city,
@@ -4535,20 +4560,27 @@ async function userDetail(params) {
 }
 
 async function userLevel() {
-  const bundle = await fetchProfileBundle({ needRecent: false, needPower: true });
-  if (bundle.login && bundle.login.invalid) throw new Error('QQ 音乐登录已失效，请重新登录');
-  if (!bundle.power || !bundle.power.ok) {
-    throw new Error('获取 QQ 音乐账号等级失败：' + ((bundle.power && bundle.power.message) || '接口返回为空'));
+  const empty = { level: 0, progress: 0, listenSongs: 0, nextPlayCount: 0 };
+  if (!hasLoginCookie()) {
+    hostLog('profile.level skip=not_logged_in');
+    return empty;
   }
-  const p = bundle.power.power;
+  const bundle = await fetchProfileBundle({ needRecent: false, needPower: true });
+  if (bundle.notLoggedIn || (bundle.login && bundle.login.invalid)) {
+    hostLog('profile.level skip=' + (bundle.notLoggedIn ? 'not_logged_in' : 'invalid_login'));
+    return empty;
+  }
+  const powerOk = !!(bundle.power && bundle.power.ok && bundle.power.power);
+  const p = powerOk ? bundle.power.power : null;
   const legacyLevel = bundle.legacy && bundle.legacy.ok ? bundle.legacy.fields.level : undefined;
-  const level = legacyLevel !== undefined && legacyLevel > 0 ? legacyLevel : p.level;
-  const progress = p.reachMaxLevel ? 1 : (p.nextValue > 0 ? Math.max(0, Math.min(1, p.currentValue / p.nextValue)) : 0);
+  const level = legacyLevel !== undefined && legacyLevel > 0 ? legacyLevel : (p ? p.level : 0);
+  const progress = p ? (p.reachMaxLevel ? 1 : (p.nextValue > 0 ? Math.max(0, Math.min(1, p.currentValue / p.nextValue)) : 0)) : 0;
+  if (!p) hostLog('profile.level degraded reason=' + qqShortMsg((bundle.power && bundle.power.message) || 'power_unavailable'));
   return {
     level: toInt(level, 0),
     progress: progress,
     listenSongs: toInt(qqResolveListenSongs(bundle), 0),
-    nextPlayCount: p.nextValue > 0 ? p.nextValue : 0,
+    nextPlayCount: p && p.nextValue > 0 ? p.nextValue : 0,
   };
 }
 
