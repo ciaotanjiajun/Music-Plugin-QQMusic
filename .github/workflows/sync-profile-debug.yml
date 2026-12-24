@@ -1,0 +1,33 @@
+name: Debug profile patch
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-profile-debug.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run embedded patch with visible error
+        run: |
+          python3 - <<'PY'
+          import pathlib, textwrap, traceback
+          wf = pathlib.Path('.github/workflows/sync-profile-fix.yml').read_text(encoding='utf-8')
+          marker = "python3 - <<'PY'\n"
+          start = wf.index(marker) + len(marker)
+          end = wf.index('\n          PY\n', start)
+          code = textwrap.dedent(wf[start:end])
+          try:
+              exec(compile(code, 'embedded_patch.py', 'exec'), {})
+          except Exception as e:
+              tb = traceback.format_exc()
+              for line in tb.splitlines():
+                  print('::error::' + line)
+              raise SystemExit(1)
+          PY
