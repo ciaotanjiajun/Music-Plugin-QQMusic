@@ -40,13 +40,14 @@
 - **歌手 / 专辑 / MV**：`artist.detail` / `artist.songs` 走 `music.web_singer_info_svr/get_singer_detail_info` 返回歌手资料、热门歌曲与分页歌曲列表；`album.detail` 一次请求同时取专辑信息与完整曲目列表。`mv.detail` 使用曲目信息缓存的 `mvId → vid` 映射，调用 `video.VideoDataServer/get_video_info_batch` 与 `music.stream.MvUrlProxy/GetMvUrls` 解析当前可用的最高清晰度直链及多清晰度地址。
 - **评论读写**：`comments.get` 展示热门评论与分页评论，字段映射为协议 `SourceComment`；登录后支持 `comments.add` 发表评论与 `comments.delete` 删除评论，未登录时返回可读的登录提示。
 - **账号体系**：声明 `auth / auth.cookie / auth.qr`——`auth.cookie.help` 返回整串 Cookie 获取说明与占位文案；`auth.login.cookie` 必须同时包含 `uin` 或 `qqmusic_uin` / `p_uin` 与 `qm_keyst` 或 `qqmusic_key`，缺少 `uin` 时直接报错且不发送校验请求；**先调用 `GetLoginUserInfo` 校验登录态有效后再落盘 `state.json`**，校验日志仅记录 `req_0.code`、顶层 `code` 与是否缺 `uin`，不打印 key 或 Cookie，校验失败不覆盖旧凭证；`auth.cookie.export` 在已登录时返回当前账号完整 Cookie 供重新登录，未登录返回「当前未登录，无法导出 Cookie」；`auth.qr.create` / `auth.qr.poll` 完成微信扫码、换取凭证并同样校验后持久化 Cookie；`auth.account` 在 Cookie 失效时清理本地登录态，网络异常时保留本地会话供宿主显示离线态；`auth.logout` 清理 Cookie、账号缓存与二维码会话，导出随即报未登录。账号资料由 `user.detail` / `user.level` 读取：`GetLoginUserInfo` 完整解析 `data.info` 中的昵称、头像、VIP、QQ 号与音乐 UID，`GetLoginUserInfo` 缺昵称时用 `get_user_baseinfo_v2` / 旧主页接口兜底，已有缓存昵称不会被「QQ音乐用户」覆盖；`user.detail` 聚合 `fcg_get_profile_homepage`、`GetHomepageHeader`、`GetProfileReport`、`GetPlayRecentlyInfo`，返回真实签名、关注 / 粉丝 / 动态 / 听歌量、生日、6 位省市区代码与最多 30 首带可播字段的最近在听歌曲，最近在听按歌曲 id 去重并保持接口返回的最近播放顺序；`user.level` 使用 `QueryLevelDetailPage` 与旧资料接口返回等级、听歌量、升级进度与下一等级所需听歌量，并与 `user.detail` 保持同一听歌量口径；需要登录态的接口复用当前 Cookie，最近在听接口失败、未登录或无记录时返回空数组并记录日志，不导致 `user.detail` 整体失败；等级接口不可用时返回真实 0 字段并记录降级日志。
+- **社交关系与收藏**：登录后声明 `user.follows` / `user.followers`。`user.follows` 通过 `music.concern.RelationList/GetFollowSingerList` 与 `GetFollowUserList` 分页拉取关注歌手和关注用户，按旧主页资料中的 `followsingernum` / `followusernum` 分项计数换算 `From` / `Size` 并合并去重保序，返回与 `SourceUserInfo` 对齐的条目；`user.followers` 使用 `GetFansList` 返回真实粉丝列表，不再调用已返回 HTTP 404 的旧 `friend_follow_or_listen_list.fcg`。`user.subscribedArtists` 使用 `GetFollowSingerList` 返回 `SourceArtist`；`user.subscribedAlbums` 优先使用 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2`，失败时回退 `fcg_get_profile_order_asset.fcg` 并返回 `SourceAlbum`。网络失败、未登录、Cookie 失效、解析失败与隐私锁定均抛出明确错误，只有接口成功且确实没有数据时才返回空数组；`user.events` 目前没有可靠的公开动态列表接口，不声明能力并抛出明确不支持错误。
 - **纯 JavaScript**：脚本内置 Base64 / UTF-8 解码与 HTML 实体清理工具，无任何宿主扩展依赖；不使用 `fetch`、Node API 或平台专属二进制，联网统一走 `musicHost.request`，可在 QuickJS 宿主运行。
 
 ## 支持能力
 
 当前源码：[`plugins/qqmusic/plugin.js`](plugins/qqmusic/plugin.js)。
 
-`@capabilities`：`search, track, stream, lyric, recommend, recommend.public, recommend.daily, fm, playlist, artist, album, chart, mv, comment, auth, auth.cookie, auth.qr, user`
+`@capabilities`：`search, track, stream, lyric, recommend, recommend.public, recommend.daily, fm, playlist, artist, album, chart, mv, comment, auth, auth.cookie, auth.qr, user, user.follows, user.followers`
 
 | 能力 | 协议方法 | 状态 | 说明 |
 |---|---|---|---|
@@ -64,8 +65,10 @@
 | 评论 | `comments.get`、`comments.add`、`comments.delete` | ✅ 已实现 | 声明 `comment`；发表 / 删除评论需登录 |
 | 账号 | `auth.state`、`auth.account`、`auth.cookie.help`、`auth.login.cookie`、`auth.cookie.export`、`auth.logout`、`auth.qr.create`、`auth.qr.poll` | ✅ 已实现 | Cookie 登录需同时含 `uin` 与 `qm_keyst` 或 `qqmusic_key`；`auth.cookie.help` 返回多步指引，`auth.cookie.export` 已登录返回完整 Cookie、未登录报错；微信扫码登录；校验有效后落盘，登出清理 |
 | 账号资料 | `user.detail`、`user.level` | ✅ 已实现（需登录） | 声明 `user`；`user.detail` 返回与 `SourceUserInfo` 对齐的真实资料、6 位省市区、生日毫秒时间戳与最多 30 首可播 recentSongs；`user.level` 返回与 `SourceUserLevel` 对齐的等级、听歌量、升级进度与下一等级阈值；多接口互备，最近在听失败返回空数组并记录日志，不导致详情整体失败 |
+| 社交关系 | `user.follows`、`user.followers`、`user.subscribedArtists`、`user.subscribedAlbums` | ✅ 已实现（需登录） | 声明 `user.follows`、`user.followers`；`user.follows` 合并关注歌手与关注用户并分页去重保序，映射 `SourceUserInfo`；`user.followers` 读取真实粉丝列表；`user.subscribedArtists` / `user.subscribedAlbums` 返回真实收藏歌手与专辑（分别映射 `SourceArtist` / `SourceAlbum`），失败抛明确错误，仅成功且确实为空时返回 `[]` |
+| 用户动态 | `user.events` | ⛔ 未实现 | 未找到可靠的 QQ 音乐公开动态列表接口，不声明 `user.events`；直接调用抛出明确不支持错误，不用 `[]` 伪装成「没有动态」 |
 | 短信登录 | `auth.sms.send`、`auth.login.sms`、`auth.login.phone` | ⛔ 未实现 | 没有稳定的公开 Web 接口，未声明 `auth.sms`，调用返回明确提示 |
-| 其他 | `user.follows`、`track.wiki`、`podcast.*` | 空结构 / 未声明 | 不声明 `podcast`、`wiki` 等能力，直接调用返回空结构，不伪造数据 |
+| 其他 | `track.wiki`、`podcast.*` | 空结构 / 未声明 | 不声明 `podcast`、`wiki` 等能力，直接调用返回空结构，不伪造数据 |
 
 说明：
 
@@ -87,9 +90,9 @@
 
 - 单文件 UTF-8 JavaScript，头部 JSDoc 声明 `@id` | `@name` | `@version` | `@description` | `@author` | `@capabilities` | `@updateUrl`；
 - 导出 `module.exports = { dispatch(method, params) }`，实现协议 v1 的 `handshake` 与 `shutdown`；
-- 当前 `qqmusic` 插件实现的方法：`handshake`、`search.tracks` | `search.artists` | `search.albums`（`search.users` | `search.playlists` | `search.podcastShows` 返回空）、`track.detail`、`stream.resolve`、`lyric.get`、`playlist.get` | `playlist.hot` | `playlist.user` | `playlist.likedIds` | `playlist.tracks` | `playlist.create` | `playlist.update` | `playlist.delete` | `playlist.subscribe` | `playlist.reorder`（明确不支持）、`like.set`、`recommend.playlists` | `recommend.daily` | `recommend.fm`、`fm.trash`、`charts.list`、`artist.detail` | `artist.songs`、`album.detail`、`mv.detail`、`comments.get` | `comments.add` | `comments.delete`、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.login.cookie` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.logout`、`user.detail` | `user.level`（`auth.login.phone` | `auth.login.sms` | `auth.sms.send` 明确提示不支持）、`shutdown` 等；
-- 写操作（歌单管理、红心、发表 / 删除评论、`fm.trash`）与个人数据读取（`playlist.user` / `playlist.likedIds`）需要登录；未登录时返回明确登录提示或空列表，不伪造成功；
-- 未声明能力对应的只读方法返回空结构（如 `user.follows`、`track.wiki`、`podcast.*` 等）；`user.detail` 与 `user.level` 需要当前 Cookie 登录态，失败时返回明确错误；
+- 当前 `qqmusic` 插件实现的方法：`handshake`、`search.tracks` | `search.artists` | `search.albums`（`search.users` | `search.playlists` | `search.podcastShows` 返回空）、`track.detail`、`stream.resolve`、`lyric.get`、`playlist.get` | `playlist.hot` | `playlist.user` | `playlist.likedIds` | `playlist.tracks` | `playlist.create` | `playlist.update` | `playlist.delete` | `playlist.subscribe` | `playlist.reorder`（明确不支持）、`like.set`、`recommend.playlists` | `recommend.daily` | `recommend.fm`、`fm.trash`、`charts.list`、`artist.detail` | `artist.songs`、`album.detail`、`mv.detail`、`comments.get` | `comments.add` | `comments.delete`、`auth.state` | `auth.account` | `auth.cookie.help` | `auth.login.cookie` | `auth.cookie.export` | `auth.qr.create` | `auth.qr.poll` | `auth.logout`、`user.detail` | `user.level` | `user.follows` | `user.followers` | `user.subscribedArtists` | `user.subscribedAlbums`（`user.events` | `auth.login.phone` | `auth.login.sms` | `auth.sms.send` 明确提示不支持）、`shutdown` 等；
+- 写操作（歌单管理、红心、发表 / 删除评论、`fm.trash`）与个人数据读取（`playlist.user` / `playlist.likedIds` / `user.follows` / `user.followers` / `user.subscribedArtists` / `user.subscribedAlbums`）需要登录；未登录时返回明确登录提示或空列表，不伪造成功；社交读取失败、Cookie 失效或解析失败一律抛出明确错误，只有接口成功且确实没有数据时才返回空数组；
+- 未声明能力对应的只读方法返回空结构（如 `track.wiki`、`podcast.*` 等）；`user.events` 未声明并抛出明确不支持错误；`user.detail`、`user.level` 与社交方法需要当前 Cookie 登录态，未登录、失效或失败时返回明确错误；
 - 完整协议与宿主 API 见主程序仓库的 [`docs/PLUGIN_PROTOCOL.md`](https://github.com/ciaotanjiajun/Music/blob/main/docs/PLUGIN_PROTOCOL.md)；
 - 第三方可以按同一协议自写在线源插件，通过宿主插件页导入即可运行。
 
@@ -109,7 +112,8 @@
 
 ### 版本说明
 
-- **`2026.12.24.3`（当前测试版）**：补齐账号资料、等级与最近在听，`@capabilities` 增加 `user`。`auth.account` 支持解析 `GetLoginUserInfo` 的 `data.info` 昵称 / 头像 / VIP / QQ 号与音乐 UID，缺昵称时用基础资料与旧主页接口兜底，已缓存昵称不被默认文案覆盖；实现 `user.detail`（真实签名、关注、粉丝、动态、听歌量、生日毫秒、6 位省市区、最近在听可播歌曲）与 `user.level`（真实等级、听歌量、升级进度、下一等级阈值）。最近在听最多返回 30 首，按歌曲 id 去重并保持最近播放顺序；接口失败、未登录或无记录时返回空数组并写日志，不使 `user.detail` 整体失败；无法获取的等级字段使用真实 0 并记录降级日志。日志不输出 Cookie、key 或响应正文。
+- **`2026.12.24.4`（当前测试版）**：补全社交关系与收藏能力，`@capabilities` 增加 `user.follows`、`user.followers`。`user.follows` 通过 `music.concern.RelationList/GetFollowSingerList` 与 `GetFollowUserList` 拉取关注歌手和关注用户，结合旧主页分项计数换算分页，按 id / mid / EncUin 去重保序合并，返回真实 `SourceUserInfo`；`user.followers` 使用 `GetFansList` 返回真实粉丝列表（旧 `friend_follow_or_listen_list.fcg` 已返回 HTTP 404，不再使用）；`user.subscribedArtists` 返回真实关注歌手（`SourceArtist`），`user.subscribedAlbums` 优先走 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2` 并支持旧收藏专辑接口回退（`SourceAlbum`）；未登录、Cookie 失效、网络失败、解析失败与隐私锁定均抛出明确错误，只有接口成功且确实为空才返回 `[]`；`user.events` 没有可靠公开接口，未声明能力并抛出明确不支持错误。新增 `qq_social_test.js` 覆盖关注 11 条合并分页、粉丝 4 条、收藏歌手 / 专辑、空态与全部错误分支。
+- **`2026.12.24.3`（上一测试版）**：补齐账号资料、等级与最近在听，`@capabilities` 增加 `user`。`auth.account` 支持解析 `GetLoginUserInfo` 的 `data.info` 昵称 / 头像 / VIP / QQ 号与音乐 UID，缺昵称时用基础资料与旧主页接口兜底，已缓存昵称不被默认文案覆盖；实现 `user.detail`（真实签名、关注、粉丝、动态、听歌量、生日毫秒、6 位省市区、最近在听可播歌曲）与 `user.level`（真实等级、听歌量、升级进度、下一等级阈值）。最近在听最多返回 30 首，按歌曲 id 去重并保持最近播放顺序；接口失败、未登录或无记录时返回空数组并写日志，不使 `user.detail` 整体失败；无法获取的等级字段使用真实 0 并记录降级日志。日志不输出 Cookie、key 或响应正文。
 - **`2026.12.24.2`（上一测试版）**：保留 QRC 音译歌词解密功能，修正错误未来版本号并统一使用发布当天日期 `2026.12.24`。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
 
 ## 已知限制
@@ -118,6 +122,8 @@
 - **不支持手机号 / 短信登录**：QQ音乐没有稳定公开的网页短信登录接口，未声明 `auth.sms`，`auth.sms.send` / `auth.login.sms` / `auth.login.phone` 返回明确提示。Cookie 登录必须使用同时包含 `uin` 与 `qm_keyst` 或 `qqmusic_key` 的完整 Cookie，支持 `uin` / `qqmusic_uin` / `p_uin` 与 `qm_keyst` / `qqmusic_key`；只粘贴单个 key 且缺 `uin` 会直接报错且不发送请求。可调用 `auth.cookie.help` 查看获取路径：登录 y.qq.com → F12 → 网络 / Network → 刷新页面 → 点「文档 / Doc」请求 → 标头 / Headers → 请求标头 / Request Headers → 复制 / Copy Cookie 的整串值；登录成功后可用 `auth.cookie.export` 导出当前完整 Cookie。若宿主登录页仍显示 `MUSIC_U` 提示文字，请忽略该提示，直接粘贴 QQ音乐整串 Cookie。
 - **登录态校验依赖公开接口**：`GetLoginUserInfo` 返回失效（如 `1000`）时清理本地 Cookie；网络异常时保留本地 Cookie，由宿主区分「离线」与「未登录」。没有真实账号 Cookie 时只能通过匿名接口与模拟登录响应验证拒绝逻辑、持久化与写请求结构，无法在仓库 CI 中覆盖真实账号下的写操作结果。
 - **账号资料接口与降级**：`user.detail` / `user.level` 复用当前 Cookie，聚合 `GetLoginUserInfo`、`get_user_baseinfo_v2`、旧主页 `fcg_get_profile_homepage.fcg`、`GetHomepageHeader`、`GetProfileReport`、`QueryLevelDetailPage` 与 `GetPlayRecentlyInfo`。`GetHomepageHeader` 可能返回 `10000` 空壳，此时关注 / 粉丝 / 动态由旧主页接口兜底；昵称头像缺失时使用登录信息或 `auth.account` 缓存兜底。无法获取的计数字段与等级字段返回真实 `0` 并记录降级日志；最近在听接口失败、未登录或确实无记录时返回 `recentSongs: []` 并记录日志，不导致 `user.detail` 整体失败；未登录且无资料时 `user.detail` 返回明确空态对象、`user.level` 返回全 `0` 字段。QQ 音乐未公开稳定的「动态数」独立字段，优先读取主页 Header 返回的事件计数字段，没有该字段时 `eventCount` 为 `0`；省市区若接口返回名称会按内置行政区划表转为 6 位代码，生日按本地日期转为毫秒时间戳。真实登录态下的字段可用性仍以账号实际返回为准。
+- **社交关系接口边界**：旧关注用户接口 `friend_follow_or_listen_list.fcg` 已返回 HTTP 404，旧关注歌手接口 `fcg_order_singer_getlist.fcg` 匿名返回 `code:1000` 且公开实现反馈登录后也常被收紧，因此现代接口 `music.concern.RelationList/GetFollowSingerList`、`GetFollowUserList`、`GetFansList` 为主数据源，旧关注歌手接口仅作非鉴权失败时的后备。现代接口要求登录 Cookie 与加密账号标识 `euin`，以 `HostUin` 传目标账号的加密标识；旧主页返回的 `follownum = followusernum + followsingernum`，`user.follows` 按「关注歌手在前、关注用户在后」合并并去重。列表行通常只有 `MID`（歌手）或 `EncUin`（用户），若接口未提供数字 ID，会用 `OtherInfo.SingerID` 优先，否则以 `EncUin` / `MID` 生成稳定正整数 ID 用于去重与展示，不伪造昵称或头像；接口失败、未登录、Cookie 失效、解析失败与隐私锁定都抛出明确错误，只有成功且确实为空才返回 `[]`。`user.events` 未发现可靠的公开动态列表接口，不声明能力并抛出明确不支持错误；查看他人账号时若无法取得其加密标识会提示无法查看，不会回退成自己的列表。
+- **社交关系接口与收藏专辑取数**：`user.subscribedArtists` 复用 `GetFollowSingerList` 映射 `SourceArtist`；`user.subscribedAlbums` 优先调用 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2` 读取 `v_list`，失败时回退旧 `fav/fcgi-bin/fcg_get_profile_order_asset.fcg?reqtype=2` 读取 `albumlist`，两者都失败会抛出明确错误，不会用空数组掩盖失败。当前项目 CI 与本地自动化测试使用模拟账号响应覆盖关注 11 条、粉丝 4 条、动态不支持与收藏空 / 满数据、分页去重、鉴权失效、网络失败、解析失败和日志脱敏；真实账号的在线字段仍以宿主登录 Cookie 实际返回为准。
 - **私人 FM**：`recommend.fm` 匿名使用雷达推荐接口分页去重，免费可播曲目优先排列；若某页均为 VIP / 付费曲目会自动翻页寻找可播内容，保证匿名也能从列表直接播放；接口返回空或需要登录时，登录态下回退 `get_radio_track`。`fm.trash`（不喜欢）需要登录。推荐内容由 QQ音乐接口决定，可能随账号状态与风控变化。
 - **歌单管理边界**：`playlist.tracks` / `playlist.update` / `playlist.delete` 只能管理当前账号本人创建的歌单（`dirId < 200`），收藏或他人歌单会返回明确错误；`playlist.reorder` 没有稳定公开接口，返回明确不支持错误，不会用「删除后重加」冒险改写用户数据。`playlist.likedIds` 最多读取前 1000 首红心歌曲。
 - **评论与 MV**：`comments.add` / `comments.delete` 需要登录；评论内容上限 300 字。`mv.detail` 依赖此前搜索、榜单或曲目详情缓存的 `mvId → vid` 映射；若插件进程重启后直接调用 `mv.detail`，需要先重新打开对应歌曲详情以恢复映射。MV 是否可播与清晰度取决于版权、账号权益与接口返回。
