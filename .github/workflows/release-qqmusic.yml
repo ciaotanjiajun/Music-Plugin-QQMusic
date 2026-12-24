@@ -1,4 +1,4 @@
-# Publish QQ Music plugin (stable Latest / test Pre-release) - trigger 2026.12.27
+# Publish QQ Music plugin (stable Latest / test Pre-release) - trigger 2026.12.24.2
 name: Publish QQ Music plugin
 
 on:
@@ -43,6 +43,12 @@ jobs:
             pre=true
           else
             pre=false
+          fi
+          today=$(TZ=Asia/Shanghai date +%Y.%m.%d)
+          date_part=$(printf '%s' "$v" | cut -d. -f1-3)
+          if [ "$date_part" != "$today" ]; then
+            echo "::error::version date '$date_part' must equal publish date '$today' (future dates are forbidden)" >&2
+            exit 1
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
