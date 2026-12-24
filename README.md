@@ -102,13 +102,13 @@
 | 测试版 | `YYYY.MM.DD.N`（`N` 为当天第 N 版） | `qqmusic-vYYYY.MM.DD.N` | **Pre-release**，不影响 Latest，仅供手动下载验收 |
 
 - 工作流文件：`.github/workflows/release-qqmusic.yml`；触发路径 `plugins/qqmusic/plugin.js` 与工作流自身，也支持 `workflow_dispatch` 手动触发。
-- 工作流会校验：`@version` 格式、`plugin.js` 与 `PLUGIN_VERSION` 一致、`@id` / `@name` / `@updateUrl` 元数据完整、JavaScript 语法检查、`qqmusic.js` 的 SHA-256。
+- 工作流会校验：`@version` 格式、版本日期等于发布当天（Asia/Shanghai，禁止未来日期或提前日期）、`plugin.js` 与 `PLUGIN_VERSION` 一致、`@id` / `@name` / `@updateUrl` 元数据完整、JavaScript 语法检查、`qqmusic.js` 的 SHA-256。
 - 同一 tag 已存在时禁止覆盖：若已上传资产摘要与本次不同，工作流直接失败；必须递增 `@version` 后重新发布。
 - 宿主的「检查更新」与「一键更新」只接收正式版本；测试版仅供手动下载与测试，不进入正式版在线更新通道。
 
 ### 版本说明
 
-- **`2026.12.27`（当前版本）**：修复 `lyric.get` 对粤语、日语歌曲 QRC 音译歌词 `roma` 的解析。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
+- **`2026.12.24.2`（当前测试版）**：保留 QRC 音译歌词解密功能，修正错误未来版本号并统一使用发布当天日期 `2026.12.24`。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
 
 ## 已知限制
 
