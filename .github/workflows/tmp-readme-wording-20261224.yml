@@ -1,0 +1,50 @@
+name: Temp README wording cleanup
+
+on:
+  push:
+    paths:
+      - '.github/workflows/tmp-readme-wording-20261224.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download and verify README
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 'https://aka.doubaocdn.com/s/PrTVbj6lXR' -o README.md
+          echo '4478600fd08f6e9011a4bd27aabf16aad563cf3d040d8e90085acf455683fc9e  README.md' | sha256sum -c -
+
+      - name: Validate wording
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require('fs');
+          const terms = ['测试版', '正式版', '正式版本', '测试渠道', '稳定版', '双通道', '测试通道', '稳定通道'];
+          const s = fs.readFileSync('README.md', 'utf8');
+          for (const t of terms) if (s.includes(t)) throw new Error('README.md contains ' + t);
+          NODE
+          git diff --exit-code -- plugins/qqmusic/plugin.js
+
+      - name: Commit and push README
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add README.md
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'docs(qqmusic): use neutral release wording'
+          git push origin HEAD:main
