@@ -1,0 +1,70 @@
+name: Apply final profile patch fixed
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/sync-profile-fix.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync-fix:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply embedded profile patch
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64, json, re, zlib, pathlib
+          wf = pathlib.Path('.github/workflows/sync-profile-final.yml').read_text(encoding='utf-8')
+          m = re.search(r"b64 = '([^']+)'", wf)
+          assert m, 'embedded payload not found'
+          payload = json.loads(zlib.decompress(base64.b64decode(m.group(1))).decode('utf-8'))
+          p = pathlib.Path('plugins/qqmusic/plugin.js')
+          s = p.read_text(encoding='utf-8').replace('\r\n', '\n').replace('\r', '\n')
+          s, n = re.subn(r'^ \* @capabilities .*$', ' * @capabilities ' + payload['capLine'], s, count=1, flags=re.M)
+          assert n == 1, 'capability line not found'
+          s, n = re.subn(r'^const CAPABILITIES = \[[\s\S]*?\];$', payload['capArray'], s, count=1, flags=re.M)
+          assert n == 1, 'capability array not found'
+          def replace_between(start, end, new_text):
+              global s
+              i = s.index(start)
+              j = s.index(end, i + len(start))
+              assert j > i
+              s = s[:i] + new_text.rstrip('\n') + '\n\n' + s[j:]
+          def replace_func(start, new_text):
+              global s
+              i = s.index(start)
+              m2 = re.search(r'^(?:async )?function [A-Za-z0-9_]+\(', s[i + len(start):], flags=re.M)
+              assert m2, 'next function not found after ' + start
+              j = i + len(start) + m2.start()
+              s = s[:i] + new_text.rstrip('\n') + '\n\n' + s[j:]
+          replace_func('async function fetchRecentListen(', payload['recent'])
+          replace_func('async function fetchProfileBundle(', payload['bundle'])
+          replace_between('async function userDetail(params)', 'function extractAccountFromLoginData(', payload['user'])
+          assert "  'user'," in s
+          assert s.count('async function userLevel(') == 1
+          assert 'async function userDetail(params)' in s
+          assert 'async function fetchProfileBundle(opts)' in s
+          p.write_text(s, encoding='utf-8')
+          pathlib.Path('README.md').write_text(payload['readme'], encoding='utf-8')
+          print('patched plugin bytes', p.stat().st_size)
+          PY
+          node --check plugins/qqmusic/plugin.js
+
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git rm -f .github/workflows/sync-profile-reset.yml .github/workflows/sync-profile-final.yml .github/workflows/sync-profile-fix.yml
+          git add plugins/qqmusic/plugin.js README.md
+          git commit -m 'fix(qqmusic): finalize account profile, level and recent listening'
+          git push origin HEAD:main
