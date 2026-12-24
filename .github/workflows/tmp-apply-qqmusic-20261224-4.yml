@@ -1,0 +1,38 @@
+name: Temp apply QQMusic 2026.12.24.4
+
+on:
+  push:
+    paths:
+      - '.github/workflows/tmp-apply-qqmusic-20261224-4.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download verified files and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 'https://aka.doubaocdn.com/s/zbZB4A1qnF' -o plugins/qqmusic/plugin.js
+          curl -fsSL --retry 3 --retry-delay 2 'https://aka.doubaocdn.com/s/4zjfiumJ4c' -o README.md
+          echo 'cd41ba66da87f097bcbf6d883e7fd43590361c2dcafb42aa91b519e979258bf7  plugins/qqmusic/plugin.js' | sha256sum -c -
+          echo '4d233fa5f1413e475643244e2644696a2c042bc138dd4d020d4c523e0b330371  README.md' | sha256sum -c -
+          node --check plugins/qqmusic/plugin.js
+          v=$(sed -n 's/^ \* @version //p' plugins/qqmusic/plugin.js | head -n 1 | tr -d '\r')
+          test "$v" = '2026.12.24.4'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add plugins/qqmusic/plugin.js README.md
+          if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
+          git commit -m 'feat(qqmusic): social capabilities and collections 2026.12.24.4'
+          git push origin HEAD:main
