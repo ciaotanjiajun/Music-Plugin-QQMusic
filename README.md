@@ -72,7 +72,7 @@
 
 说明：
 
-- 插件分正式版 | 测试版双通道，随宿主「设置 → 更新渠道」切换；稳定版只接收正式版本，测试版可额外接收测试版更新。
+- 插件通过 GitHub Release 发布，`@version` 与对应 Release tag 一一对应；宿主「设置 → 更新渠道」按 GitHub 的 `Pre-release` 标记决定可见范围。
 - 当前 QQ音乐公开接口对匿名用户可播放的曲目有限；实际可用音质与曲目范围取决于歌曲版权、账号登录态与会员权益，本插件不会绕过这些限制。
 - QQ音乐没有向本插件提供逐字歌词（YRC）；`yrc / ytlrc / yromalrc` 恒为空串，宿主将自动使用行级歌词的线性进度展示。音译 `romaji` 需宿主以 `withRomaji:true` 请求才返回，无音译歌曲正常返回原文歌词。
 
@@ -98,23 +98,23 @@
 
 ## 发布与 CI
 
-推送 `main` 后由 GitHub Actions 自动发布，产物为 `qqmusic.js`（内容与 `plugins/qqmusic/plugin.js` 完全一致，由工作流复制并校验版本号与 SHA-256）。沿用与主程序一致的双通道口径：
+推送 `main` 后由 GitHub Actions 自动发布，产物为 `qqmusic.js`（内容与 `plugins/qqmusic/plugin.js` 完全一致，由工作流复制并校验版本号与 SHA-256）。沿用与主程序一致的版本与发布标记约定：
 
-| 通道 | `@version` 格式 | Git Tag | Release 类型 |
-|---|---|---|---|
-| 正式版 | `YYYY.MM.DD` | `qqmusic-vYYYY.MM.DD` | 普通 GitHub Release，设为 **Latest**，随 `qqmusic.js` 发布 |
-| 测试版 | `YYYY.MM.DD.N`（`N` 为当天第 N 版） | `qqmusic-vYYYY.MM.DD.N` | **Pre-release**，不影响 Latest，仅供手动下载验收 |
+| `@version` 格式 | Git Tag | GitHub 发布标记 |
+|---|---|---|
+| `YYYY.MM.DD` | `qqmusic-vYYYY.MM.DD` | GitHub Release，设为 **Latest**，随 `qqmusic.js` 发布 |
+| `YYYY.MM.DD.N`（`N` 为当天第 N 版） | `qqmusic-vYYYY.MM.DD.N` | GitHub **Pre-release**，不影响 Latest，仅供手动下载验收 |
 
 - 工作流文件：`.github/workflows/release-qqmusic.yml`；触发路径 `plugins/qqmusic/plugin.js` 与工作流自身，也支持 `workflow_dispatch` 手动触发。
 - 工作流会校验：`@version` 格式、版本日期等于发布当天（Asia/Shanghai，禁止未来日期或提前日期）、`plugin.js` 与 `PLUGIN_VERSION` 一致、`@id` / `@name` / `@updateUrl` 元数据完整、JavaScript 语法检查、`qqmusic.js` 的 SHA-256。
 - 同一 tag 已存在时禁止覆盖：若已上传资产摘要与本次不同，工作流直接失败；必须递增 `@version` 后重新发布。
-- 宿主的「检查更新」与「一键更新」只接收正式版本；测试版仅供手动下载与测试，不进入正式版在线更新通道。
+- 宿主的「检查更新」与「一键更新」仅处理 `YYYY.MM.DD` 格式版本；带 `YYYY.MM.DD.N` 格式的 Release 为 **Pre-release**，不影响 Latest，也不进入该更新流程，仅供手动下载验收。
 
 ### 版本说明
 
-- **`2026.12.24.4`（当前测试版）**：补全社交关系与收藏能力，`@capabilities` 增加 `user.follows`、`user.followers`。`user.follows` 通过 `music.concern.RelationList/GetFollowSingerList` 与 `GetFollowUserList` 拉取关注歌手和关注用户，结合旧主页分项计数换算分页，按 id / mid / EncUin 去重保序合并，返回真实 `SourceUserInfo`；`user.followers` 使用 `GetFansList` 返回真实粉丝列表（旧 `friend_follow_or_listen_list.fcg` 已返回 HTTP 404，不再使用）；`user.subscribedArtists` 返回真实关注歌手（`SourceArtist`），`user.subscribedAlbums` 优先走 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2` 并支持旧收藏专辑接口回退（`SourceAlbum`）；未登录、Cookie 失效、网络失败、解析失败与隐私锁定均抛出明确错误，只有接口成功且确实为空才返回 `[]`；`user.events` 没有可靠公开接口，未声明能力并抛出明确不支持错误。新增 `qq_social_test.js` 覆盖关注 11 条合并分页、粉丝 4 条、收藏歌手 / 专辑、空态与全部错误分支。
-- **`2026.12.24.3`（上一测试版）**：补齐账号资料、等级与最近在听，`@capabilities` 增加 `user`。`auth.account` 支持解析 `GetLoginUserInfo` 的 `data.info` 昵称 / 头像 / VIP / QQ 号与音乐 UID，缺昵称时用基础资料与旧主页接口兜底，已缓存昵称不被默认文案覆盖；实现 `user.detail`（真实签名、关注、粉丝、动态、听歌量、生日毫秒、6 位省市区、最近在听可播歌曲）与 `user.level`（真实等级、听歌量、升级进度、下一等级阈值）。最近在听最多返回 30 首，按歌曲 id 去重并保持最近播放顺序；接口失败、未登录或无记录时返回空数组并写日志，不使 `user.detail` 整体失败；无法获取的等级字段使用真实 0 并记录降级日志。日志不输出 Cookie、key 或响应正文。
-- **`2026.12.24.2`（上一测试版）**：保留 QRC 音译歌词解密功能，修正错误未来版本号并统一使用发布当天日期 `2026.12.24`。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
+- **`2026.12.24.4`**：补全社交关系与收藏能力，`@capabilities` 增加 `user.follows`、`user.followers`。`user.follows` 通过 `music.concern.RelationList/GetFollowSingerList` 与 `GetFollowUserList` 拉取关注歌手和关注用户，结合旧主页分项计数换算分页，按 id / mid / EncUin 去重保序合并，返回真实 `SourceUserInfo`；`user.followers` 使用 `GetFansList` 返回真实粉丝列表（旧 `friend_follow_or_listen_list.fcg` 已返回 HTTP 404，不再使用）；`user.subscribedArtists` 返回真实关注歌手（`SourceArtist`），`user.subscribedAlbums` 优先走 `music.musicasset.AlbumFavRead/GetAlbumFavInfo_v2` 并支持旧收藏专辑接口回退（`SourceAlbum`）；未登录、Cookie 失效、网络失败、解析失败与隐私锁定均抛出明确错误，只有接口成功且确实为空才返回 `[]`；`user.events` 没有可靠公开接口，未声明能力并抛出明确不支持错误。新增 `qq_social_test.js` 覆盖关注 11 条合并分页、粉丝 4 条、收藏歌手 / 专辑、空态与全部错误分支。
+- **`2026.12.24.3`**：补齐账号资料、等级与最近在听，`@capabilities` 增加 `user`。`auth.account` 支持解析 `GetLoginUserInfo` 的 `data.info` 昵称 / 头像 / VIP / QQ 号与音乐 UID，缺昵称时用基础资料与旧主页接口兜底，已缓存昵称不被默认文案覆盖；实现 `user.detail`（真实签名、关注、粉丝、动态、听歌量、生日毫秒、6 位省市区、最近在听可播歌曲）与 `user.level`（真实等级、听歌量、升级进度、下一等级阈值）。最近在听最多返回 30 首，按歌曲 id 去重并保持最近播放顺序；接口失败、未登录或无记录时返回空数组并写日志，不使 `user.detail` 整体失败；无法获取的等级字段使用真实 0 并记录降级日志。日志不输出 Cookie、key 或响应正文。
+- **`2026.12.24.2`**：保留 QRC 音译歌词解密功能，修正错误未来版本号并统一使用发布当天日期 `2026.12.24`。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
 
 ## 已知限制
 
