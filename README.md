@@ -33,7 +33,7 @@
 - **曲目详情**：`track.detail` 通过 `fcg_play_single_song.fcg` 批量拉取完整曲目信息，失败时仅对小批量走 `music.pf_song_detail_svr/get_song_detail_yqq` 后备；缺失的曲目跳过，不阻塞其余结果。
 - **播放取流**：`stream.resolve` 按音质优先级「`br>=999000` 且有无损资源时 `F000` 无损 → `M800` 320k → `M500` 128k → `C400` AAC；`br>=320000` 时 `M800` → `M500` → `C400`；否则 `M500` → `C400`」逐个请求 `vkey.GetVkeyServer/CgiGetVkey`，拿到非空 `purl` 立即返回 `{ "<id>": { url, headers } }`，自动附带 `User-Agent` 与 `Referer: https://y.qq.com/`。`filename` 使用曲目真实 `file.media_mid`（旧榜单接口缺失时补查完整详情），避免拿到不可播地址。
 - **版权 / VIP 失败提示**：不绕过付费、会员或 DRM 限制。未登录遇到 VIP / 付费歌曲提示「该歌曲为 VIP/付费歌曲，请先登录 QQ 音乐账号后再试」；已登录但无权益提示「该歌曲受版权或会员权益限制，当前账号暂无播放权限（需 VIP 或购买）」；其余受版权或暂不提供播放的歌曲返回可读错误，而不是空地址。
-- **行级歌词 + 翻译**：`lyric.get` 优先走 `music.musichallSong.PlayLyricInfo/GetPlayLyricInfo` 取 `lyric / trans / roma`，内置纯 JavaScript Base64 → UTF-8 解码与 HTML 实体清理；`getTrackRaw` 失败或缺少 `mid` 时会重新查询曲目详情再取歌词。已登录请求返回空歌词或异常时先自动重试无 Cookie 请求，仍为空再回退 `fcg_query_lyric_new.fcg` 且备用请求不携带 Cookie，避免被失效登录态连带拒绝。每次尝试都会写设备日志，记录 `id`、`mid`、状态码、HTTP 状态、响应长度与解析结果，不打印完整响应正文和 Cookie；接口失败、HTTP 非 200、空歌词与解析失败分别归类，仍为空时保留明确 `message` 而不是空串，宿主「重试歌词」会重新拉取而不缓存空结果。QQ音乐当前不提供逐字歌词（YRC）给本插件，`yrc / ytlrc / yromalrc` **始终返回空字符串**，由宿主自动回退按行线性进度；音译 `roma` 若为二进制或不可读内容会被丢弃，不输出乱码。
+- **行级歌词 + 翻译 + 音译**：`lyric.get` 优先走 `music.musichallSong.PlayLyricInfo/GetPlayLyricInfo` 取 `lyric / trans / roma`，内置纯 JavaScript Base64 → UTF-8 解码与 HTML 实体清理；`getTrackRaw` 失败或缺少 `mid` 时会重新查询曲目详情再取歌词。QQ音乐主接口返回的 `roma` 音译字段为私有加密 + zlib 压缩的 QRC 数据，插件内置纯 JavaScript 解密、inflate 与逐字转行级 LRC，保留逐行时间轴并与原文歌词时间轴对齐；仅当 `withRomaji:true` 时返回 `romaji`，`withRomaji:false` 严格返回空字符串。已登录请求返回空歌词或异常时先自动重试无 Cookie 请求，仍为空再回退 `fcg_query_lyric_new.fcg` 且备用请求不携带 Cookie，避免被失效登录态连带拒绝；备用接口没有 `roma` 时不伪造音译。每次尝试都会写设备日志，记录 `id`、`mid`、状态码、HTTP 状态、响应长度与解析结果，不打印完整响应正文、Cookie、密钥或密文；接口失败、HTTP 非 200、空歌词与解析失败分别归类，仍为空或音译解密失败时保留明确 `message` 而不是空串，宿主「重试歌词」会重新拉取而不缓存空结果。QQ音乐当前不提供逐字歌词（YRC）给本插件，`yrc / ytlrc / yromalrc` **始终返回空字符串**，由宿主自动回退按行线性进度。
 - **歌单 / 推荐 / 每日推荐 / 私人 FM**：`playlist.get` 使用 `music.srfDissInfo.DissInfo/CgiGetDiss` 分页拉取歌单详情与曲目（旧 `fcg_ucc_getcdinfo_byids_cp` 作为后备）；`playlist.hot` 取音乐馆热门歌单；`recommend.playlists` 取推荐歌单广场并带热门推荐后备；`recommend.daily` 取推荐流歌曲卡片并批量补齐详情，免费可播曲目优先排列，登录态下随账号个性化，匿名也可用「声明 `recommend.public`」。`recommend.fm` 使用 `music.recommend.TrackRelationServer/GetRadarSong` 分页并跨页去重，免费可播曲目优先排列，整页均为 VIP 曲目时自动翻页寻找可播内容，实现「下一首」持续换歌；登录态下空结果回退 `get_radio_track`。`fm.trash` 通过 `music.feedback.FeedbackBlack/AddDislike` 标记不喜欢，需要登录。
 - **歌单管理与收藏**：`playlist.user` 读取用户自建歌单（含「我喜欢」），`playlist.likedIds` 分页读取红心歌曲；登录后支持 `playlist.tracks` 增删歌曲、`playlist.create` 新建歌单、`playlist.update` 改名 / 改简介（按 `mask=95` 原样回传封面、标签与公开状态）、`playlist.delete` 删除歌单、`playlist.subscribe` 收藏 / 取消收藏歌单、`like.set` 红心 / 取消红心。`playlist.reorder` 没有稳定的公开网页接口，直接调用会返回明确不支持错误，不做有数据风险的删后重加。
 - **排行榜**：`charts.list` 返回 QQ音乐官方榜单，并映射为伪歌单 ID「`2000000000 + topid`」；宿主打开榜单时调用 `playlist.get` 自动识别伪 ID 并返回 `{ info, tracks }`，曲目详情与播放取流链路同普通歌曲。
@@ -53,7 +53,7 @@
 | 搜索 | `search.tracks`、`search.artists`、`search.albums` | ✅ 已实现 | 支持分页；`search.users` / `search.playlists` / `search.podcastShows` 返回空结构 |
 | 曲目 | `track.detail` | ✅ 已实现 | 批量获取完整曲目 DTO（含封面、时长、歌手 / 专辑 ID、标签、MV ID） |
 | 取流 | `stream.resolve` | ✅ 已实现 | 按音质优先级降级；VIP / 版权限制返回可读错误，不绕过付费或 DRM |
-| 歌词 | `lyric.get` | ✅ 已实现 | 行级 LRC + 翻译；详情重查、空响应无 Cookie 重试、备用接口、设备日志与明确错误文案；`yrc / ytlrc / yromalrc` 恒为空串 |
+| 歌词 | `lyric.get` | ✅ 已实现 | 行级 LRC + 翻译 + 按 `withRomaji` 返回的音译 LRC（QRC 纯 JS 解密并转行级时间轴）；详情重查、空响应无 Cookie 重试、备用接口、设备日志与明确错误文案；`yrc / ytlrc / yromalrc` 恒为空串 |
 | 推荐 | `recommend.daily`、`recommend.playlists` | ✅ 已实现 | 声明 `recommend.public` 与 `recommend.daily`，匿名可用；免费可播曲目优先排序，每日推荐随登录态个性化 |
 | 私人 FM | `recommend.fm`、`fm.trash` | ✅ 已实现 | 声明的 `fm`；雷达推荐分页去重，免费可播曲目优先，匿名可听；`fm.trash` 需登录 |
 | 榜单 | `charts.list`、`playlist.get`（伪歌单 ID） | ✅ 已实现 | 伪歌单 ID 为 `2000000000 + topid` |
@@ -70,7 +70,7 @@
 
 - 插件分正式版 | 测试版双通道，随宿主「设置 → 更新渠道」切换；稳定版只接收正式版本，测试版可额外接收测试版更新。
 - 当前 QQ音乐公开接口对匿名用户可播放的曲目有限；实际可用音质与曲目范围取决于歌曲版权、账号登录态与会员权益，本插件不会绕过这些限制。
-- QQ音乐没有向本插件提供逐字歌词（YRC）；`yrc / ytlrc / yromalrc` 恒为空串，宿主将自动使用行级歌词的线性进度展示。
+- QQ音乐没有向本插件提供逐字歌词（YRC）；`yrc / ytlrc / yromalrc` 恒为空串，宿主将自动使用行级歌词的线性进度展示。音译 `romaji` 需宿主以 `withRomaji:true` 请求才返回，无音译歌曲正常返回原文歌词。
 
 ## 安装
 
@@ -106,6 +106,10 @@
 - 同一 tag 已存在时禁止覆盖：若已上传资产摘要与本次不同，工作流直接失败；必须递增 `@version` 后重新发布。
 - 宿主的「检查更新」与「一键更新」只接收正式版本；测试版仅供手动下载与测试，不进入正式版在线更新通道。
 
+### 版本说明
+
+- **`2026.12.27`（当前版本）**：修复 `lyric.get` 对粤语、日语歌曲 QRC 音译歌词 `roma` 的解析。内置纯 JavaScript 私有 3DES 解密与 zlib inflate，将主接口返回的十六进制 QRC 密文还原为 UTF-8 音译文本，逐字格式转换为带逐行时间轴的 LRC 并与原文歌词时间轴对齐；严格按 `withRomaji` 返回，备用接口无 `roma` 时不伪造，解密失败不返回密文或乱码并给出明确 `message`。新增离线夹具与真实联网测试覆盖《大哥》《海阔天空》《Lemon》、无音译歌曲、备用接口与坏密文场景。
+
 ## 已知限制
 
 - **扫码登录实际为微信扫码**：`auth.qr.create` / `auth.qr.poll` 已接入，但受宿主二维码组件与网络层限制，不能渲染 QQ 原生 PNG 二维码，也拿不到 QQ 原生扫码所需的中间 Cookie；当前由 QQ音乐网页登录使用的微信开放平台二维码接口生成可编码的确认链接，用户需使用微信扫码并确认。宿主登录页若固定显示「请使用 QQ音乐 App 扫码登录」，请以插件返回二维码为准。二维码 5 分钟内有效，过期后需重新生成。
@@ -114,7 +118,7 @@
 - **私人 FM**：`recommend.fm` 匿名使用雷达推荐接口分页去重，免费可播曲目优先排列；若某页均为 VIP / 付费曲目会自动翻页寻找可播内容，保证匿名也能从列表直接播放；接口返回空或需要登录时，登录态下回退 `get_radio_track`。`fm.trash`（不喜欢）需要登录。推荐内容由 QQ音乐接口决定，可能随账号状态与风控变化。
 - **歌单管理边界**：`playlist.tracks` / `playlist.update` / `playlist.delete` 只能管理当前账号本人创建的歌单（`dirId < 200`），收藏或他人歌单会返回明确错误；`playlist.reorder` 没有稳定公开接口，返回明确不支持错误，不会用「删除后重加」冒险改写用户数据。`playlist.likedIds` 最多读取前 1000 首红心歌曲。
 - **评论与 MV**：`comments.add` / `comments.delete` 需要登录；评论内容上限 300 字。`mv.detail` 依赖此前搜索、榜单或曲目详情缓存的 `mvId → vid` 映射；若插件进程重启后直接调用 `mv.detail`，需要先重新打开对应歌曲详情以恢复映射。MV 是否可播与清晰度取决于版权、账号权益与接口返回。
-- **无逐字歌词与歌词异常处理**：`yrc / ytlrc / yromalrc` 恒为空字符串，宿主自动回退按行线性进度；部分歌曲无翻译或音译为正常情况，`roma` 若为加密 / 二进制内容会被丢弃避免乱码。`lyric.get` 在设备日志中记录曲目 `id`、`mid`、主备接口状态 / 错误码、HTTP 状态码、响应长度与解析结果，不打印完整响应正文和 Cookie；请求失败、HTTP 非 200、空歌词与解析失败分别归类，空歌词会先重试无 Cookie 请求再走备用接口，仍为空或接口异常时返回明确 `message`，宿主「重试歌词」可重新拉取。
+- **无逐字歌词与歌词异常处理**：`yrc / ytlrc / yromalrc` 恒为空字符串，宿主自动回退按行线性进度；部分歌曲无翻译或音译为正常情况。音译 `roma` 若为主接口的 QRC 加密数据，已内置纯 JavaScript 解密并转为逐行 LRC 后返回，仅 `withRomaji:true` 时输出，`withRomaji:false` 严格为空；备用接口没有 `roma` 时不伪造，解密失败时返回明确 `message` 且不会输出原始十六进制、密文或乱码；无音译歌曲仍正常返回原文歌词。`lyric.get` 在设备日志中记录曲目 `id`、`mid`、主备接口状态 / 错误码、HTTP 状态码、响应长度与解析结果，不打印完整响应正文、Cookie、密钥或密文；请求失败、HTTP 非 200、空歌词与解析失败分别归类，空歌词会先重试无 Cookie 请求再走备用接口，仍为空或接口异常时返回明确 `message`，宿主「重试歌词」可重新拉取。
 - **取流与音质限制**：能否播放及最高音质取决于歌曲版权、地区、账号登录态与会员权益；匿名只能播放免费歌曲的标准音质，VIP / 付费歌曲会返回可读错误而不会绕过限制。取流 URL 由 QQ音乐动态签发并带时效，需使用 `stream.resolve` 返回的 `headers`（`User-Agent`、`Referer`）播放。
 - **每日推荐与匿名可用性**：`recommend.daily` 声明 `recommend.public` 与 `recommend.daily`，匿名也可获取推荐流歌曲，免费可播曲目优先排列；登录后随账号个性化。每日推荐内容与歌单可用性由 QQ音乐接口决定，接口调整时可能变化；没有结果时返回明确错误，不伪造数据。
 - **专辑 / 歌手 / 榜单字段**：榜单 `updateFrequency` 暂为空字符串（列表接口不下发，避免编造更新频率）；部分热门歌单接口不返回创建者昵称时 `creatorName` 为空字符串。
