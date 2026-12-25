@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.26.1
+ * @version 2026.12.26.2
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.26.1';
+const PLUGIN_VERSION = '2026.12.26.2';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -5232,6 +5232,16 @@ function qqMapArtistRow(raw) {
 
 const qqArtistStatsCache = {};
 const QQ_ARTIST_STATS_BATCH_SIZE = 4;
+const QQ_ARTIST_STATS_NUM = 1;
+const QQ_ARTIST_STATS_MAX_RETRIES = 2;
+const QQ_ARTIST_STATS_RETRY_DELAY_MS = 150;
+function qqIsArtistStatsRetryableError(e) {
+  const msg = msgOf(e);
+  if (/500013/.test(msg)) return true;
+  if (/(timeout|timed\s*out|超时)/i.test(msg)) return true;
+  if (/网络请求失败|网络异常|网络繁忙|网络错误|network|socket|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|fetch failed|temporar|服务繁忙|系统繁忙|HTTP\s*(?:408|429|500|502|503|504)\b/i.test(msg)) return true;
+  return false;
+}
 async function qqFetchArtistStats(id, what, name) {
   const numericId = toInt(id, 0);
   const label = name || ('#' + numericId);
@@ -5242,11 +5252,26 @@ async function qqFetchArtistStats(id, what, name) {
   if (Object.prototype.hasOwnProperty.call(qqArtistStatsCache, cacheKey)) {
     return qqArtistStatsCache[cacheKey];
   }
-  let data;
-  try {
-    data = await fetchSingerData(numericId, 0, 0);
-  } catch (e) {
-    throw new Error(what + '失败：歌手「' + label + '」专辑 / MV 数量获取失败：' + msgOf(e) + '，请稍后重试');
+  let data = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= QQ_ARTIST_STATS_MAX_RETRIES; attempt++) {
+    if (attempt > 0) {
+      hostLog('social.artist_stats retry id=' + numericId + ' attempt=' + attempt + ' err=' + qqShortMsg(msgOf(lastErr)));
+      await searchWait(QQ_ARTIST_STATS_RETRY_DELAY_MS * attempt);
+    }
+    try {
+      // num 至少为 1：get_singer_detail_info 对部分歌手（如 14504）在 num=0 时返回 500013；
+      // 只读取 total_album / total_mv，不把返回的少量歌曲写入缓存。
+      data = await fetchSingerData(numericId, 0, QQ_ARTIST_STATS_NUM);
+      lastErr = null;
+      break;
+    } catch (e) {
+      lastErr = e;
+      if (attempt >= QQ_ARTIST_STATS_MAX_RETRIES || !qqIsArtistStatsRetryableError(e)) break;
+    }
+  }
+  if (lastErr) {
+    throw new Error(what + '失败：歌手「' + label + '」专辑 / MV 数量获取失败：' + msgOf(lastErr) + '，请稍后重试');
   }
   const d = asMap(data);
   const albumCount = qqArtistCountField(d, ['total_album', 'totalAlbum', 'TotalAlbum']);
