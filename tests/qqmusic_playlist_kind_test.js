@@ -31,9 +31,9 @@ const plugin = mod.exports;
   const ok = (name) => { passed++; console.log('PASS', name); };
 
   {
-    assert.strictEqual(headerVersion, '2026.12.25.1');
+    assert.strictEqual(headerVersion, '2026.12.26.1');
     const hs = await plugin.dispatch('handshake', {});
-    assert.strictEqual(hs.plugin.version, '2026.12.25.1');
+    assert.strictEqual(hs.plugin.version, '2026.12.26.1');
     for (const cap of [
       'playlist.sections',
       'playlist.liked',

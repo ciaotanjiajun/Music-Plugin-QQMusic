@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.26
+ * @version 2026.12.26.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.26';
+const PLUGIN_VERSION = '2026.12.26.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -5148,7 +5148,7 @@ async function qqFetchSingerIdByMid(midRaw) {
     try {
       const info = await qqFetchHomepageHeaderInfo({ SingerMid: candidates[i] }, '解析歌手 ID');
       const singer = asMap(info.Singer || info.singer);
-      const id = toInt(qqPickVal(singer, ['SingerID', 'SingerId', 'singerId', 'singerID', 'ID', 'id']), 0);
+      const id = qqPositiveInt(qqPickVal(singer, ['SingerID', 'SingerId', 'singerID', 'singerId', 'singerid', 'singer_id']));
       if (id > 0) {
         qqSingerIdByMidCache[raw] = id;
         return id;
@@ -5192,6 +5192,14 @@ async function qqFetchAlbumIdByMid(midRaw) {
   }
   return 0;
 }
+function qqArtistCountField(obj, keys) {
+  const n = qqPickNumVal(obj, keys);
+  return n !== undefined && n >= 0 ? n : undefined;
+}
+function qqPickArtistSingerId(obj) {
+  // 只接受明确的 SingerID 字段，禁止用 Uin / id 或关注关系中的其他数字兜底。
+  return qqPositiveInt(qqPickVal(asMap(obj), ['SingerID', 'SingerId', 'singerID', 'singerId', 'singerid', 'singer_id']));
+}
 function qqMapArtistRow(raw) {
   const row = asMap(raw);
   const nested = qqFirstMap(row.singer, row.Singer, row.baseInfo, row.BasicInfo, row.basicInfo, row.info);
@@ -5201,25 +5209,88 @@ function qqMapArtistRow(raw) {
   const name = cleanText(qqPickText(d, ['Name', 'name', 'SingerName', 'singerName', 'singername', 'title']));
   let avatarUrl = qqPickImage(d, ['AvatarUrl', 'avatarUrl', 'Avatar', 'avatar', 'SingerPic', 'singerPic', 'picUrl', 'pic', 'HeadPic']);
   if (!avatarUrl && mid) avatarUrl = avatarFromSingerMid(mid);
-  let numeric = qqPositiveInt(qqPickVal(other, ['SingerID', 'SingerId', 'singerId', 'ID', 'id']));
-  if (!numeric) numeric = qqPositiveInt(qqPickVal(d, ['SingerID', 'SingerId', 'singerId', 'singerID', 'ID', 'id', 'Uin', 'uin']));
+  let numeric = qqPickArtistSingerId(other);
+  if (!numeric) numeric = qqPickArtistSingerId(d);
   if (!name && !mid && !avatarUrl && numeric <= 0) return null;
   const briefDesc = cleanMultiline(qqPickText(d, ['Desc', 'desc', 'Description', 'description', 'Signature', 'signature']));
-  const albumCount = qqPickNumVal(d, ['AlbumNum', 'albumNum', 'AlbumCount', 'albumCount', 'album_num', 'album_count']);
-  const mvCount = qqPickNumVal(d, ['MvNum', 'mvNum', 'MvCount', 'mvCount', 'mv_num', 'mv_count']);
+  const albumCount = qqArtistCountField(d, ['AlbumNum', 'albumNum', 'AlbumCount', 'albumCount', 'album_num', 'album_count']);
+  const mvCount = qqArtistCountField(d, ['MvNum', 'mvNum', 'MvCount', 'mvCount', 'mv_num', 'mv_count']);
   const value = {
     id: numeric,
     name: name,
     avatarUrl: avatarUrl,
     briefDesc: briefDesc,
-    albumCount: albumCount !== undefined ? albumCount : 0,
-    mvCount: mvCount !== undefined ? mvCount : 0,
+    albumCount: albumCount,
+    mvCount: mvCount,
   };
   const keys = [];
   if (numeric > 0) keys.push('i:' + numeric);
   if (mid) keys.push('m:' + mid);
   if (!keys.length) keys.push('n:' + (name || avatarUrl));
   return { value: value, keys: keys, mid: mid, needsId: numeric <= 0 };
+}
+
+const qqArtistStatsCache = {};
+const QQ_ARTIST_STATS_BATCH_SIZE = 4;
+async function qqFetchArtistStats(id, what, name) {
+  const numericId = toInt(id, 0);
+  const label = name || ('#' + numericId);
+  if (numericId <= 0) {
+    throw new Error(what + '失败：歌手「' + label + '」缺少有效数字 ID，无法获取专辑 / MV 数量');
+  }
+  const cacheKey = String(numericId);
+  if (Object.prototype.hasOwnProperty.call(qqArtistStatsCache, cacheKey)) {
+    return qqArtistStatsCache[cacheKey];
+  }
+  let data;
+  try {
+    data = await fetchSingerData(numericId, 0, 0);
+  } catch (e) {
+    throw new Error(what + '失败：歌手「' + label + '」专辑 / MV 数量获取失败：' + msgOf(e) + '，请稍后重试');
+  }
+  const d = asMap(data);
+  const albumCount = qqArtistCountField(d, ['total_album', 'totalAlbum', 'TotalAlbum']);
+  const mvCount = qqArtistCountField(d, ['total_mv', 'totalMv', 'TotalMv']);
+  if (albumCount === undefined || mvCount === undefined) {
+    throw new Error(what + '失败：歌手「' + label + '」详情未返回有效的专辑 / MV 数量，请稍后重试');
+  }
+  const stats = { albumCount: albumCount, mvCount: mvCount };
+  qqArtistStatsCache[cacheKey] = stats;
+  return stats;
+}
+function qqIsKnownCount(v) {
+  return typeof v === 'number' && isFinite(v) && v >= 0;
+}
+async function qqEnrichArtistCounts(artists, what) {
+  const list = Array.isArray(artists) ? artists : [];
+  const pending = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    const albumKnown = qqIsKnownCount(item && item.albumCount);
+    const mvKnown = qqIsKnownCount(item && item.mvCount);
+    if (!albumKnown || !mvKnown) {
+      pending.push({ item: item, albumKnown: albumKnown, mvKnown: mvKnown });
+    }
+  }
+  for (let start = 0; start < pending.length; start += QQ_ARTIST_STATS_BATCH_SIZE) {
+    const batch = pending.slice(start, start + QQ_ARTIST_STATS_BATCH_SIZE);
+    const statsList = await Promise.all(batch.map(function (entry) {
+      return qqFetchArtistStats(entry.item.id, what, entry.item.name);
+    }));
+    for (let j = 0; j < batch.length; j++) {
+      const entry = batch[j];
+      const stats = statsList[j];
+      if (!entry.albumKnown) entry.item.albumCount = stats.albumCount;
+      if (!entry.mvKnown) entry.item.mvCount = stats.mvCount;
+    }
+  }
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (!qqIsKnownCount(item && item.albumCount) || !qqIsKnownCount(item && item.mvCount)) {
+      throw new Error(what + '失败：歌手「' + ((item && item.name) || (item && item.id) || '未知歌手') + '」专辑 / MV 数量缺失，请稍后重试');
+    }
+  }
+  return list;
 }
 
 async function qqMappedArtistList(rows, what) {
@@ -5245,9 +5316,11 @@ async function qqMappedArtistList(rows, what) {
   for (let i = 0; i < candidates.length; i += 6) {
     const batch = candidates.slice(i, i + 6);
     const ids = await Promise.all(batch.map(async function (mapped) {
-      if (mapped.value.id > 0) return mapped.value.id;
-      if (!mapped.mid) return 0;
-      return await qqFetchSingerIdByMid(mapped.mid);
+      if (mapped.needsId) {
+        if (!mapped.mid) return 0;
+        return await qqFetchSingerIdByMid(mapped.mid);
+      }
+      return mapped.value.id;
     }));
     for (let j = 0; j < batch.length; j++) {
       const mapped = batch[j];
@@ -5449,6 +5522,7 @@ async function subscribedArtists(params) {
     throw new Error(what + '失败：接口返回空列表但与收藏总数不一致，请稍后重试');
   }
   const out = await qqMappedArtistList(page.rows, what);
+  await qqEnrichArtistCounts(out, what);
   hostLog('social.subscribedArtists result=' + out.length + ' offset=' + offset + ' limit=' + limit);
   return out;
 }
