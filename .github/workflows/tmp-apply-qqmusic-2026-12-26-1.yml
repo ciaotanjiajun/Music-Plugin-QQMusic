@@ -1,0 +1,49 @@
+name: Temp apply QQMusic 2026.12.26.1
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp-apply-qqmusic-2026-12-26-1.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download, verify and test
+        env:
+          PLUGIN_URL: https://aka.doubaocdn.com/s/SU6ra4TEd7
+          README_URL: https://aka.doubaocdn.com/s/z8vIb5DnUx
+          TEST1_URL: https://aka.doubaocdn.com/s/JNJ653zdDF
+          TEST2_URL: https://aka.doubaocdn.com/s/wCrGHVjQcY
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "$PLUGIN_URL" -o plugins/qqmusic/plugin.js
+          curl -fsSL "$README_URL" -o README.md
+          curl -fsSL "$TEST1_URL" -o tests/qqmusic_playlist_kind_test.js
+          curl -fsSL "$TEST2_URL" -o tests/qqmusic_subscribed_artists_test.js
+          printf '%s  %s\n' '38de1d44eb0615d919e00ca233782c10ef95ee8e09e1479735753a4a98a4ed7a' 'plugins/qqmusic/plugin.js' | sha256sum -c -
+          printf '%s  %s\n' '213ee25c7b7d40cdf07765c2c58640edb7d0f65da623094d497d58865663d36c' 'README.md' | sha256sum -c -
+          printf '%s  %s\n' '651a623984b08bc187f1c17c2c375beede52893b48b3b4c50f24771b516a3f6d' 'tests/qqmusic_playlist_kind_test.js' | sha256sum -c -
+          printf '%s  %s\n' '2e9ad3e9ee92070b901adaf66be6a08b5508f108b08abb1867a2ff6cd8a4263c' 'tests/qqmusic_subscribed_artists_test.js' | sha256sum -c -
+          node --check plugins/qqmusic/plugin.js
+          node tests/qqmusic_playlist_kind_test.js
+          node tests/qqmusic_subscribed_artists_test.js
+
+      - name: Commit and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add plugins/qqmusic/plugin.js README.md tests/qqmusic_playlist_kind_test.js tests/qqmusic_subscribed_artists_test.js
+          if git diff --cached --quiet; then echo 'no file changes'; exit 0; fi
+          git commit -m 'fix(qqmusic): enrich subscribed artist counts for 2026.12.26.1'
+          git push origin HEAD:main
