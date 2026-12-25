@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: write
-  actions: write
 
 jobs:
   apply:
@@ -25,6 +24,7 @@ jobs:
           mkdir -p /tmp/bundle
           tar -xzf /tmp/bundle.tar.gz -C /tmp/bundle
           cp -a /tmp/bundle/Music-Plugin-QQMusic/. .
+          git checkout -- .github/workflows/release-qqmusic.yml
       - name: Commit and push
         shell: bash
         run: |
@@ -35,10 +35,3 @@ jobs:
           if git diff --cached --quiet; then echo 'no changes'; exit 0; fi
           git commit -m '歌单契约升级：显式歌单分区与 kind 语义'
           git push origin HEAD:main
-      - name: Dispatch release workflow
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh workflow run release-qqmusic.yml --ref main
