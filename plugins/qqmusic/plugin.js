@@ -3,17 +3,17 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.25
+ * @version 2026.12.25.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
- * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers
+ * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
  * @updateUrl https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js
  */
 'use strict';
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.25';
+const PLUGIN_VERSION = '2026.12.25.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -26,6 +26,9 @@ const CAPABILITIES = [
   'recommend.daily',
   'fm',
   'playlist',
+  'playlist.sections',
+  'playlist.liked',
+  'playlist.created',
   'artist',
   'album',
   'chart',
@@ -37,6 +40,8 @@ const CAPABILITIES = [
   'user',
   'user.follows',
   'user.followers',
+  'user.subscribedArtists',
+  'user.subscribedAlbums',
 ];
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -2232,6 +2237,7 @@ async function fetchPlaylistByOldApi(id) {
       trackCount: toInt(cd.songnum, tracks.length),
       creatorName: cleanText(toStr(cd.nickname || creator.name)),
       subscribed: false,
+      kind: toInt(cd.dirid !== undefined ? cd.dirid : cd.dirId, 0) === 201 ? 'liked' : 'other',
     },
     tracks: tracks,
   };
@@ -2286,6 +2292,7 @@ async function playlistGetById(id) {
       trackCount: toInt(dirinfo.songnum, total || tracks.length),
       creatorName: cleanText(toStr(creator.nick || creator.name || dirinfo.nick || dirinfo.host_nick)),
       subscribed: false,
+      kind: 'other',
     },
     tracks: tracks,
   };
@@ -3157,6 +3164,7 @@ function playlistFromCreatedDiss(raw) {
     trackCount: toInt(m.song_cnt !== undefined ? m.song_cnt : (m.songnum !== undefined ? m.songnum : m.song_count), 0),
     creatorName: cleanText(toStr(m.nickname || m.creator_name || (account && account.nickname) || '')),
     subscribed: false,
+    kind: dirid === 201 ? 'liked' : 'created',
   };
 }
 
@@ -3201,6 +3209,7 @@ function playlistFromOwnedApiItem(raw) {
     trackCount: toInt(m.song_cnt !== undefined ? m.song_cnt : (m.songNum !== undefined ? m.songNum : (m.songnum !== undefined ? m.songnum : m.song_count)), 0),
     creatorName: cleanText(toStr(m.nickname || m.creator || m.creatorName || (account && account.nickname) || '')),
     subscribed: false,
+    kind: dirId === 201 ? 'liked' : 'created',
   };
 }
 
