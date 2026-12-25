@@ -25,14 +25,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL "$PLUGIN_URL" -o plugins/qqmusic/plugin.js
-          curl -fsSL "$README_URL" -o README.md
-          curl -fsSL "$TEST1_URL" -o tests/qqmusic_playlist_kind_test.js
-          curl -fsSL "$TEST2_URL" -o tests/qqmusic_subscribed_artists_test.js
-          printf '%s  %s\n' '38de1d44eb0615d919e00ca233782c10ef95ee8e09e1479735753a4a98a4ed7a' 'plugins/qqmusic/plugin.js' | sha256sum -c -
-          printf '%s  %s\n' '213ee25c7b7d40cdf07765c2c58640edb7d0f65da623094d497d58865663d36c' 'README.md' | sha256sum -c -
-          printf '%s  %s\n' '651a623984b08bc187f1c17c2c375beede52893b48b3b4c50f24771b516a3f6d' 'tests/qqmusic_playlist_kind_test.js' | sha256sum -c -
-          printf '%s  %s\n' '2e9ad3e9ee92070b901adaf66be6a08b5508f108b08abb1867a2ff6cd8a4263c' 'tests/qqmusic_subscribed_artists_test.js' | sha256sum -c -
+          node <<'NODE'
+          const fs = require('fs');
+          const crypto = require('crypto');
+          const jobs = [
+            [process.env.PLUGIN_URL, 'plugins/qqmusic/plugin.js', '38de1d44eb0615d919e00ca233782c10ef95ee8e09e1479735753a4a98a4ed7a'],
+            [process.env.README_URL, 'README.md', '213ee25c7b7d40cdf07765c2c58640edb7d0f65da623094d497d58865663d36c'],
+            [process.env.TEST1_URL, 'tests/qqmusic_playlist_kind_test.js', '651a623984b08bc187f1c17c2c375beede52893b48b3b4c50f24771b516a3f6d'],
+            [process.env.TEST2_URL, 'tests/qqmusic_subscribed_artists_test.js', '2e9ad3e9ee92070b901adaf66be6a08b5508f108b08abb1867a2ff6cd8a4263c'],
+          ];
+          (async () => {
+            for (const [url, dest, sha] of jobs) {
+              const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'curl/8.0' } });
+              if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
+              const buf = Buffer.from(await res.arrayBuffer());
+              fs.writeFileSync(dest, buf);
+              const got = crypto.createHash('sha256').update(buf).digest('hex');
+              if (got !== sha) throw new Error('sha mismatch ' + dest + ': ' + got);
+              console.log('downloaded ' + dest + ' bytes=' + buf.length + ' sha=' + got);
+            }
+          })().catch((e) => { console.error(e); process.exit(1); });
+          NODE
           node --check plugins/qqmusic/plugin.js
           node tests/qqmusic_playlist_kind_test.js
           node tests/qqmusic_subscribed_artists_test.js
