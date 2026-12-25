@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.25.1
+ * @version 2026.12.26
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.25.1';
+const PLUGIN_VERSION = '2026.12.26';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
