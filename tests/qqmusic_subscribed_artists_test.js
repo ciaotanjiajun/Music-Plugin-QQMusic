@@ -7,7 +7,7 @@ const path = require('path');
 const pluginPath = path.join(__dirname, '..', 'plugins', 'qqmusic', 'plugin.js');
 const source = fs.readFileSync(pluginPath, 'utf8');
 const headerVersion = (source.match(/@version\s+([^\s*]+)/) || [])[1];
-const EXPECTED_VERSION = '2026.12.26.1';
+const EXPECTED_VERSION = '2026.12.26.2';
 
 const DEFAULT_STATE = {
   cookies: { uin: '10001', qm_keyst: 'test-key', euin: 'EUIN_TEST' },
@@ -22,7 +22,7 @@ function loadPlugin(handler) {
   global.musicHost = {
     state: JSON.parse(JSON.stringify(DEFAULT_STATE)),
     platform: 'windows',
-    appVersion: '2026.12.26.1',
+    appVersion: '2026.12.26.2',
     async request(req) { return await handler(req); },
     saveState() {},
     log() {},
@@ -45,7 +45,7 @@ const FAVORITES = [
   { id: 5346, mid: '001S0X000k75Z2', name: '歌手五', uin: '900005', albums: 9, mvs: 87 },
   { id: 4559, mid: '000Q4iPr0k75Z2', name: '歌手六', uin: '900006', albums: 18, mvs: 190 },
   { id: 4560, mid: '0008mAdz0k75Z2', name: '歌手七', uin: '900007', albums: 30, mvs: 301 },
-  { id: 4561, mid: '000C6H3x0k75Z2', name: '歌手八', uin: '900008', albums: 0, mvs: 0 },
+  { id: 14504, mid: '000MikuMikuMikuMiku', name: '初音未来 (初音ミク)', uin: '900008', albums: 9934, mvs: 1509 },
 ];
 
 function favoriteRows() {
@@ -87,11 +87,14 @@ function createHarness(opts) {
   });
   const rows = o.rows || favoriteRows();
   const statsCalls = [];
+  const numZeroCalls = [];
   const homepageCalls = [];
   const detailCalls = [];
   const songsCalls = [];
   let failIds = new Set(o.failIds || []);
   let networkFailIds = new Set(o.networkFailIds || []);
+  const fail500013 = Object.assign({}, o.fail500013 || {});
+  const timeoutHostCalls = Object.assign({}, o.timeoutHostCalls || {});
   const omitFields = o.omitFields || {};
   let active = 0;
   let maxActive = 0;
@@ -123,11 +126,24 @@ function createHarness(opts) {
       const id = Number(param.singerid) || 0;
       const f = byId[id];
       if (param.num === 0) {
+        // 真实接口对部分歌手（如初音未来 14504）在 num=0 时返回 500013；生产实现必须传 num>=1。
+        numZeroCalls.push({ id: id, param: param });
+        return { status: 200, body: { code: 0, singer: { code: 500013, msg: 'num=0 not supported for singer ' + id } } };
+      }
+      if (param.num === 1) {
         statsCalls.push({ id: id, param: param });
         if (networkFailIds.has(id)) throw new Error('mock socket closed');
+        if (timeoutHostCalls[id] > 0) {
+          timeoutHostCalls[id]--;
+          throw new Error('mock timeout');
+        }
         if (failIds.has(id)) {
           await sleep(10);
           return { status: 200, body: { code: 0, singer: { code: -1, msg: 'mock detail failure' } } };
+        }
+        if (fail500013[id] > 0) {
+          fail500013[id]--;
+          return { status: 200, body: { code: 0, singer: { code: 500013, msg: 'mock 500013' } } };
         }
         active++;
         if (active > maxActive) maxActive = active;
@@ -186,6 +202,7 @@ function createHarness(opts) {
   return {
     handler: handler,
     statsCalls: statsCalls,
+    numZeroCalls: numZeroCalls,
     homepageCalls: homepageCalls,
     detailCalls: detailCalls,
     songsCalls: songsCalls,
@@ -241,12 +258,20 @@ function createHarness(opts) {
     assert.strictEqual(h.homepageCalls.length, 8, 'needsId must trigger MID resolution for every row');
     assert.deepStrictEqual(h.homepageCalls.slice().sort(), FAVORITES.map(function (x) { return x.mid; }).sort());
     assert.strictEqual(h.statsCalls.length, 8);
+    assert.strictEqual(h.numZeroCalls.length, 0, 'stats must never call get_singer_detail_info with num=0');
     h.statsCalls.forEach(function (c) {
       assert.strictEqual(c.param.sin, 0);
-      assert.strictEqual(c.param.num, 0);
+      assert.ok(c.param.num >= 1, 'stats num must be at least 1, got ' + c.param.num);
+      assert.strictEqual(c.param.num, 1);
       assert.strictEqual(c.param.sort, 5);
       assert.ok(FAVORITES.some(function (f) { return f.id === c.id; }), 'stats requested for real SingerID only');
     });
+    const miku = first.filter(function (x) { return x.id === 14504; })[0];
+    assert.ok(miku, '初音未来 (14504) must be in the subscribed artist result');
+    assert.strictEqual(miku.name, '初音未来 (初音ミク)');
+    assert.strictEqual(miku.albumCount, 9934);
+    assert.strictEqual(miku.mvCount, 1509);
+    assert.ok(h.statsCalls.some(function (c) { return c.id === 14504 && c.param.num === 1; }), '初音未来 stats must use num=1');
     assert.ok(h.getMaxActive() <= 4, 'stats concurrency must be bounded to 4, got ' + h.getMaxActive());
     assert.ok(h.getMaxActive() >= 2, 'stats requests should run concurrently, got ' + h.getMaxActive());
     const requestCountAfterFirst = h.getRequestCount();
@@ -255,9 +280,10 @@ function createHarness(opts) {
     assert.deepStrictEqual(second.map(function (x) { return [x.id, x.albumCount, x.mvCount]; }),
       FAVORITES.map(function (x) { return [x.id, x.albums, x.mvs]; }));
     assert.strictEqual(h.statsCalls.length, 8, 'per-singer stats cache must avoid repeat detail requests');
+    assert.strictEqual(h.numZeroCalls.length, 0);
     assert.strictEqual(h.homepageCalls.length, 8, 'SingerID cache must avoid repeat homepage requests');
     assert.strictEqual(h.getRequestCount(), requestCountAfterFirst + 1, 'second call should only re-fetch the follow-singer list');
-    ok('8 subscribed artists enrich real albumCount/mvCount with bounded concurrency and cache');
+    ok('8 subscribed artists (including 初音未来 14504) enrich real albumCount/mvCount with num=1, bounded concurrency and cache');
 
     for (let i = 0; i < first.length; i++) {
       const id = first[i].id;
@@ -346,6 +372,54 @@ function createHarness(opts) {
     ok('single artist stats failure rejects explicitly; retry completes and caches successes');
   }
 
+  // 4b. num=1 返回 500013 时有限重试后成功，且成功结果按歌手 ID 缓存。
+  {
+    const fixtures = [{ id: 14504, mid: '000MikuMikuMikuMiku', name: '初音未来 (初音ミク)', albums: 9934, mvs: 1509 }];
+    const rows = [{ SingerID: 14504, Name: '初音未来 (初音ミク)' }];
+    const h = createHarness({ fixtures: fixtures, rows: rows, total: 1, fail500013: { 14504: 2 } });
+    const plugin = loadPlugin(h.handler);
+    const out = await plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 });
+    assert.deepStrictEqual(out.map(function (x) { return [x.id, x.albumCount, x.mvCount]; }), [[14504, 9934, 1509]]);
+    assert.strictEqual(h.numZeroCalls.length, 0);
+    assert.strictEqual(h.statsCalls.length, 3, '500013 should retry up to 2 times then succeed on the third attempt');
+    h.statsCalls.forEach(function (c) {
+      assert.strictEqual(c.param.num, 1);
+      assert.ok(c.param.num >= 1 && c.param.num <= 20, 'stats num should stay a small positive fixed value');
+    });
+    const before = h.statsCalls.length;
+    const again = await plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 });
+    assert.deepStrictEqual(again.map(function (x) { return [x.id, x.albumCount, x.mvCount]; }), [[14504, 9934, 1509]]);
+    assert.strictEqual(h.statsCalls.length, before, 'retried successful stats must be cached by singer ID');
+    ok('500013 on num=1 retries with backoff and succeeds; result cached and num stays 1');
+  }
+
+  // 4c. 500013 持续失败时最多重试 2 次后抛出可重试错误，不返回 0 或空数组。
+  {
+    const fixtures = [{ id: 14504, mid: '000MikuMikuMikuMiku', name: '初音未来 (初音ミク)', albums: 9934, mvs: 1509 }];
+    const rows = [{ SingerID: 14504, Name: '初音未来 (初音ミク)' }];
+    const h = createHarness({ fixtures: fixtures, rows: rows, total: 1, fail500013: { 14504: 99 } });
+    const plugin = loadPlugin(h.handler);
+    await rejectWith(plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 }), /数量获取失败.*500013.*请稍后重试/, 'persistent 500013');
+    assert.strictEqual(h.statsCalls.length, 3, 'persistent 500013 must stop after 1 initial attempt + 2 retries');
+    h.statsCalls.forEach(function (c) { assert.strictEqual(c.param.num, 1); });
+    assert.strictEqual(h.numZeroCalls.length, 0);
+    ok('persistent 500013 stops after bounded retries and rejects with retryable error (no fake 0)');
+  }
+
+  // 4d. 临时超时错误重试后成功；仍受有限次重试约束。
+  {
+    const fixtures = [{ id: 14600, mid: 'mid-14600', name: '超时重试歌手', albums: 3, mvs: 4 }];
+    const rows = [{ SingerID: 14600, Name: '超时重试歌手' }];
+    const h = createHarness({ fixtures: fixtures, rows: rows, total: 1, timeoutHostCalls: { 14600: 2 } });
+    const plugin = loadPlugin(h.handler);
+    const out = await plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 });
+    assert.deepStrictEqual(out.map(function (x) { return [x.id, x.albumCount, x.mvCount]; }), [[14600, 3, 4]]);
+    assert.strictEqual(h.numZeroCalls.length, 0);
+    assert.ok(h.statsCalls.length >= 3, 'timeout should be retried and then succeed');
+    h.statsCalls.forEach(function (c) { assert.ok(c.param.num >= 1); });
+    ok('timeout is retried with bounded attempts and succeeds without changing concurrency semantics');
+  }
+
   // 5. 详情缺少 total_album/total_mv 字段、网络失败均不能伪造 0。
   {
     const h = createHarness({
@@ -367,8 +441,9 @@ function createHarness(opts) {
     });
     const plugin = loadPlugin(h.handler);
     await rejectWith(plugin.dispatch('user.subscribedArtists', { limit: 30, offset: 0 }), /数量获取失败.*网络请求失败.*请稍后重试/, 'network failure');
-    assert.ok(h.statsCalls.length >= 2, 'network retry should be attempted before failing');
-    ok('network failure while enriching stats rejects with retryable error');
+    assert.ok(h.statsCalls.length >= 4 && h.statsCalls.length <= 6, 'network failure should use bounded retries before failing, got ' + h.statsCalls.length);
+    assert.strictEqual(h.numZeroCalls.length, 0);
+    ok('network failure while enriching stats retries boundedly and rejects with retryable error');
   }
 
   // 6. 仅当接口明确返回 0 时输出 0；成功空列表才返回 []。
