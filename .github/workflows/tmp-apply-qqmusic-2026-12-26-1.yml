@@ -1,4 +1,4 @@
-name: Temp apply QQMusic 2026.12.26.1
+name: Temp dispatch QQMusic release 2026.12.26.1
 
 on:
   push:
@@ -7,56 +7,16 @@ on:
       - '.github/workflows/tmp-apply-qqmusic-2026-12-26-1.yml'
 
 permissions:
-  contents: write
+  contents: read
+  actions: write
 
 jobs:
-  apply:
+  dispatch:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Download, verify and test
+      - name: Dispatch publish workflow
         env:
-          PLUGIN_URL: https://aka.doubaocdn.com/s/SU6ra4TEd7
-          README_URL: https://aka.doubaocdn.com/s/z8vIb5DnUx
-          TEST1_URL: https://aka.doubaocdn.com/s/JNJ653zdDF
-          TEST2_URL: https://aka.doubaocdn.com/s/wCrGHVjQcY
-        shell: bash
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          node <<'NODE'
-          const fs = require('fs');
-          const crypto = require('crypto');
-          const jobs = [
-            [process.env.PLUGIN_URL, 'plugins/qqmusic/plugin.js', '38de1d44eb0615d919e00ca233782c10ef95ee8e09e1479735753a4a98a4ed7a'],
-            [process.env.README_URL, 'README.md', '213ee25c7b7d40cdf07765c2c58640edb7d0f65da623094d497d58865663d36c'],
-            [process.env.TEST1_URL, 'tests/qqmusic_playlist_kind_test.js', '651a623984b08bc187f1c17c2c375beede52893b48b3b4c50f24771b516a3f6d'],
-            [process.env.TEST2_URL, 'tests/qqmusic_subscribed_artists_test.js', '2e9ad3e9ee92070b901adaf66be6a08b5508f108b08abb1867a2ff6cd8a4263c'],
-          ];
-          (async () => {
-            for (const [url, dest, sha] of jobs) {
-              const res = await fetch(url, { signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'curl/8.0' } });
-              if (!res.ok) throw new Error('HTTP ' + res.status + ' for ' + url);
-              const buf = Buffer.from(await res.arrayBuffer());
-              fs.writeFileSync(dest, buf);
-              const got = crypto.createHash('sha256').update(buf).digest('hex');
-              if (got !== sha) throw new Error('sha mismatch ' + dest + ': ' + got);
-              console.log('downloaded ' + dest + ' bytes=' + buf.length + ' sha=' + got);
-            }
-          })().catch((e) => { console.error(e); process.exit(1); });
-          NODE
-          node --check plugins/qqmusic/plugin.js
-          node tests/qqmusic_playlist_kind_test.js
-          node tests/qqmusic_subscribed_artists_test.js
-
-      - name: Commit and push
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add plugins/qqmusic/plugin.js README.md tests/qqmusic_playlist_kind_test.js tests/qqmusic_subscribed_artists_test.js
-          if git diff --cached --quiet; then echo 'no file changes'; exit 0; fi
-          git commit -m 'fix(qqmusic): enrich subscribed artist counts for 2026.12.26.1'
-          git push origin HEAD:main
+          gh workflow run release-qqmusic.yml --ref main --repo "$GITHUB_REPOSITORY"
