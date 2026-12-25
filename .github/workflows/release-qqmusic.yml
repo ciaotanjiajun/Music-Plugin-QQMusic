@@ -107,7 +107,7 @@ jobs:
             }
             const caps = Array.isArray(hs.capabilities) ? hs.capabilities.join(',') : '';
             if (caps !== fields.capabilities) fail('handshake capabilities != @capabilities');
-            const allowedCaps = ['search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public', 'recommend.daily', 'fm', 'playlist', 'artist', 'album', 'chart', 'mv', 'comment', 'auth', 'auth.cookie', 'auth.qr', 'user', 'user.follows', 'user.followers'];
+            const allowedCaps = ['search', 'track', 'stream', 'lyric', 'recommend', 'recommend.public', 'recommend.daily', 'fm', 'playlist', 'playlist.sections', 'playlist.liked', 'playlist.created', 'artist', 'album', 'chart', 'mv', 'comment', 'auth', 'auth.cookie', 'auth.qr', 'user', 'user.follows', 'user.followers', 'user.subscribedArtists', 'user.subscribedAlbums'];
             const declared = caps ? caps.split(',') : [];
             for (const cap of declared) {
               if (allowedCaps.indexOf(cap) < 0) fail('capability declared but not implemented/supported: ' + cap);
