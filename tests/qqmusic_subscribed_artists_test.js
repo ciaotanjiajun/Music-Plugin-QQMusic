@@ -7,7 +7,7 @@ const path = require('path');
 const pluginPath = path.join(__dirname, '..', 'plugins', 'qqmusic', 'plugin.js');
 const source = fs.readFileSync(pluginPath, 'utf8');
 const headerVersion = (source.match(/@version\s+([^\s*]+)/) || [])[1];
-const EXPECTED_VERSION = '2026.12.26.2';
+const EXPECTED_VERSION = '2026.12.28.1';
 
 const DEFAULT_STATE = {
   cookies: { uin: '10001', qm_keyst: 'test-key', euin: 'EUIN_TEST' },
@@ -22,7 +22,7 @@ function loadPlugin(handler) {
   global.musicHost = {
     state: JSON.parse(JSON.stringify(DEFAULT_STATE)),
     platform: 'windows',
-    appVersion: '2026.12.26.2',
+    appVersion: '2026.12.28.1',
     async request(req) { return await handler(req); },
     saveState() {},
     log() {},

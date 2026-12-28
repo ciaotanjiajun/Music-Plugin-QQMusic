@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.27
+ * @version 2026.12.28.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.27';
+const PLUGIN_VERSION = '2026.12.28.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -87,6 +87,22 @@ const WECHAT_APP_ID = 'wx48db31d50e334801';
 const WECHAT_QR_CONNECT_URL = 'https://open.weixin.qq.com/connect/qrconnect';
 const WECHAT_QR_POLL_URL = 'https://lp.open.weixin.qq.com/connect/l/qrconnect';
 const WECHAT_QR_TTL_MS = 5 * 60 * 1000;
+const QR_CHANNEL_WECHAT = 'wechat';
+const QR_CHANNEL_QQ = 'qq';
+const QR_CHANNEL_DEFS = [
+  { id: QR_CHANNEL_WECHAT, label: '微信扫码' },
+  { id: QR_CHANNEL_QQ, label: 'QQ 扫码' },
+];
+const QR_CHANNEL_HINTS = {
+  wechat: '请使用微信扫码登录',
+  qq: '请使用 QQ 扫码登录',
+};
+const QQ_CONNECT_APP_ID = 100497308;
+const QQ_CONNECT_QR_CREATE_URL = 'https://graph.qq.com/connect/api/v1/qrcode/create';
+const QQ_CONNECT_QR_POLL_URL = 'https://graph.qq.com/connect/api/v1/qrcode/poll';
+const QQ_CONNECT_REDIRECT_URI = 'https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https%3A%2F%2Fy.qq.com%2F';
+const QQ_CONNECT_REFERER = 'https://graph.qq.com/connect/?appid=100497308&redirect_uri=https%253A%252F%252Fy.qq.com%252Fportal%252Fwx_redirect.html%253Flogin_type%253D1%2526surl%253Dhttps%25253A%25252F%25252Fy.qq.com%25252F&scope=get_user_info%2Cget_app_friends&response_type=code&state=state&color_theme=light&redirect_type=parent';
+const QQ_QR_TTL_MS = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -3721,9 +3737,71 @@ async function mvDetail(params) {
 }
 
 // ---------------------------------------------------------------------------
-// 扫码登录（微信扫码登录 QQ 音乐；二维码内容为可直接渲染的确认链接）
+// 扫码登录（微信扫码 / QQ 扫码登录 QQ 音乐；二维码内容均可直接编码渲染）
 // ---------------------------------------------------------------------------
 
+function qrChannelList() {
+  const out = [];
+  for (let i = 0; i < QR_CHANNEL_DEFS.length; i++) {
+    out.push({ id: QR_CHANNEL_DEFS[i].id, label: QR_CHANNEL_DEFS[i].label });
+  }
+  return out;
+}
+function normalizeQrChannel(raw) {
+  if (raw === undefined || raw === null) return QR_CHANNEL_WECHAT;
+  const s = toStr(raw);
+  if (!s) return QR_CHANNEL_WECHAT;
+  if (s === QR_CHANNEL_WECHAT || s === QR_CHANNEL_QQ) return s;
+  throw new Error('不支持的扫码通道：' + s + '，请使用 wechat 或 qq');
+}
+let qrSessionSeq = 0;
+function qrSessionKey(prefix) {
+  qrSessionSeq++;
+  return prefix + '_' + Date.now().toString(36) + '_' + qrSessionSeq.toString(36) + Math.floor(Math.random() * 1e6).toString(36);
+}
+function qrRandomHex32() {
+  let out = '';
+  while (out.length < 32) out += Math.floor(Math.random() * 0x100000000).toString(16);
+  return out.slice(0, 32);
+}
+function responseHeaderValue(resp, name) {
+  const target = toStr(name).toLowerCase();
+  const h = asMap(resp && resp.headers);
+  const keys = Object.keys(h);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === target) return toStr(h[keys[i]]);
+  }
+  return '';
+}
+function parseSetCookiePairs(header) {
+  const out = {};
+  const s = toStr(header);
+  if (!s) return out;
+  const re = /(?:^|,)\s*([A-Za-z0-9_\-]+)=([^;,]+)/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const name = sanitizeCookieName(m[1]);
+    const value = sanitizeCookieValue(m[2]);
+    if (name && value) out[name] = value;
+  }
+  return out;
+}
+function qqNormalizeNumericId(v) {
+  let s = toStr(v);
+  if (/^o\d+$/i.test(s)) s = s.slice(1);
+  return s.replace(/\D/g, '').replace(/^0+/, '');
+}
+function extractQqAuthCode(redirectUri) {
+  const s = toStr(redirectUri);
+  if (!s) return '';
+  const m = /[?&]code=([^&#]+)/.exec(s);
+  if (!m || !m[1]) return '';
+  try {
+    return decodeURIComponent(m[1]);
+  } catch (_e) {
+    return m[1];
+  }
+}
 function extractWechatUuid(html) {
   const s = toStr(html);
   if (!s) return '';
@@ -3740,33 +3818,150 @@ function extractWechatUuid(html) {
   return '';
 }
 
-async function authQrCreate() {
-  const url = WECHAT_QR_CONNECT_URL + '?' + buildQuery({
-    appid: WECHAT_APP_ID,
-    redirect_uri: 'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/',
+async function qqConnectPostJson(url, payload, opts) {
+  const o = asMap(opts);
+  const headers = buildHeaders({
+    'Content-Type': 'application/json; charset=utf-8',
+    'Accept': 'application/json, text/plain, */*',
+    'Origin': 'https://graph.qq.com',
+    'Referer': QQ_CONNECT_REFERER,
+    'x-connect-uuid': toStr(o.connectUuid),
+    'x-connect-locale': '2052',
+  }, '');
+  const resp = await requestWithRetry({
+    url: url,
+    method: 'POST',
+    headers: headers,
+    body: JSON.stringify(payload),
+  });
+  const status = responseStatus(resp);
+  if (status >= 400) {
+    throw new Error((toStr(o.what, 'QQ 扫码登录')) + '失败（HTTP ' + status + '）');
+  }
+  return { resp: resp, json: parseJsonResponse(resp, toStr(o.what, 'QQ 扫码登录')) };
+}
+
+async function qqConnectCreateQr() {
+  const connectUuid = qrRandomHex32();
+  const payload = {
+    appid: QQ_CONNECT_APP_ID,
+    redirect_uri: QQ_CONNECT_REDIRECT_URI,
+    scope: 'get_user_info,get_app_friends',
     response_type: 'code',
-    scope: 'snsapi_login',
-    state: 'qqmusic_plugin',
-  });
-  const html = await httpGetText(url, {
-    headers: { Referer: 'https://y.qq.com/' },
-    what: '获取登录二维码',
-  });
-  const uuid = extractWechatUuid(html);
-  if (!uuid) throw new Error('获取登录二维码失败：微信登录页未返回 uuid');
+    state: 'state',
+  };
+  let last = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await qqConnectPostJson(QQ_CONNECT_QR_CREATE_URL, payload, {
+      what: '获取 QQ 扫码二维码',
+      connectUuid: connectUuid,
+    });
+    const j = asMap(res.json);
+    const code = toInt(j.code, 0);
+    if (code === 0) {
+      const d = asMap(j.data);
+      const qrUrl = toStr(d.qrUrl || d.qr_url || d.url);
+      const qrToken = toStr(d.qrToken || d.qr_token || d.token);
+      if (!qrUrl || !qrToken) {
+        throw new Error('获取 QQ 扫码二维码失败：接口未返回二维码内容');
+      }
+      hostLog('qr.create channel=qq code=0');
+      return {
+        qrUrl: qrUrl,
+        qrToken: qrToken,
+        context: toStr(j.__context__ || j.context),
+        connectUuid: connectUuid,
+      };
+    }
+    last = { code: code, message: toStr(j.message || j.msg) };
+    if (code === 49001 && attempt === 0) {
+      await searchWait(200);
+      continue;
+    }
+    break;
+  }
+  const detail = last && last.message ? '：' + last.message : (last ? '（错误码 ' + last.code + '）' : '');
+  throw new Error('获取 QQ 扫码二维码失败' + detail);
+}
+
+async function qqConnectPollState(sess) {
+  let last = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await qqConnectPostJson(QQ_CONNECT_QR_POLL_URL, {
+      qr_token: sess.qrToken,
+      __context__: sess.context,
+    }, {
+      what: '查询 QQ 扫码状态',
+      connectUuid: sess.connectUuid,
+    });
+    const j = asMap(res.json);
+    const nextContext = toStr(j.__context__ || j.context);
+    if (nextContext) sess.context = nextContext;
+    const code = toInt(j.code, 0);
+    if (code === 0) return { code: 0, message: '', json: j };
+    last = { code: code, message: toStr(j.message || j.msg) };
+    if (code === 49001 && attempt === 0) {
+      await searchWait(200);
+      continue;
+    }
+    return { code: code, message: last.message, json: j };
+  }
+  return { code: last ? last.code : -1, message: last ? last.message : '', json: {} };
+}
+
+async function authQrCreate(params) {
+  const p = asMap(params);
+  const channel = normalizeQrChannel(p.channel);
   const now = Date.now();
-  const key = 'wx_' + now.toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
-  qrSessions[key] = { uuid: uuid, createdAt: now, status: 'waiting' };
+  let key = '';
+  let url = '';
+  if (channel === QR_CHANNEL_QQ) {
+    const created = await qqConnectCreateQr();
+    key = qrSessionKey('qq');
+    qrSessions[key] = {
+      channel: QR_CHANNEL_QQ,
+      createdAt: now,
+      status: 'waiting',
+      qrToken: created.qrToken,
+      context: created.context,
+      qrUrl: created.qrUrl,
+      connectUuid: created.connectUuid,
+    };
+    url = created.qrUrl;
+    hostLog('qr.create ok channel=qq ttl=' + Math.round(QQ_QR_TTL_MS / 1000));
+  } else {
+    const connectUrl = WECHAT_QR_CONNECT_URL + '?' + buildQuery({
+      appid: WECHAT_APP_ID,
+      redirect_uri: 'https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/',
+      response_type: 'code',
+      scope: 'snsapi_login',
+      state: 'qqmusic_plugin',
+    });
+    const html = await httpGetText(connectUrl, {
+      headers: { Referer: 'https://y.qq.com/' },
+      what: '获取登录二维码',
+    });
+    const uuid = extractWechatUuid(html);
+    if (!uuid) throw new Error('获取登录二维码失败：微信登录页未返回 uuid');
+    key = qrSessionKey('wx');
+    qrSessions[key] = { channel: QR_CHANNEL_WECHAT, uuid: uuid, createdAt: now, status: 'waiting' };
+    url = 'https://open.weixin.qq.com/connect/confirm?uuid=' + uuid;
+    hostLog('qr.create ok channel=wechat ttl=' + Math.round(WECHAT_QR_TTL_MS / 1000));
+  }
   // 清理过期会话，避免内存中无限累积。
   const keys = Object.keys(qrSessions);
   for (let i = 0; i < keys.length; i++) {
     const k = keys[i];
-    if (now - toInt(qrSessions[k] && qrSessions[k].createdAt, 0) > WECHAT_QR_TTL_MS * 2) delete qrSessions[k];
+    const s = asMap(qrSessions[k]);
+    const ttl = s.channel === QR_CHANNEL_QQ ? QQ_QR_TTL_MS : WECHAT_QR_TTL_MS;
+    if (now - toInt(s.createdAt, 0) > ttl * 2) delete qrSessions[k];
   }
-  hostLog('qr.create ok ttl=' + Math.round(WECHAT_QR_TTL_MS / 1000));
   return {
     key: key,
-    url: 'https://open.weixin.qq.com/connect/confirm?uuid=' + uuid,
+    url: url,
+    hint: QR_CHANNEL_HINTS[channel],
+    channel: channel,
+    channels: qrChannelList(),
   };
 }
 
@@ -3814,19 +4009,102 @@ async function exchangeWechatCode(code) {
   account = normalizeAccount(r.account);
   if (account.userId > 0 && !account.avatarUrl) account.avatarUrl = qlogoAvatar(account.userId);
   saveState();
-  hostLog('qr.login authorized uid=' + account.userId);
+  hostLog('qr.login authorized channel=wechat uid=' + account.userId);
   return account;
 }
 
-async function authQrPoll(params) {
-  const p = asMap(params);
-  const key = toStr(p.key);
-  const sess = key ? qrSessions[key] : null;
-  if (!sess) return { status: 'expired', message: '二维码已失效，请重新生成' };
-  if (Date.now() - toInt(sess.createdAt, 0) > WECHAT_QR_TTL_MS) {
-    delete qrSessions[key];
-    return { status: 'expired', message: '二维码已过期，请重新生成' };
+async function exchangeQqCode(code) {
+  const authCode = toStr(code);
+  if (!authCode) throw new Error('QQ 扫码登录失败：未获取到授权码，请刷新二维码重试');
+  const payload = {
+    comm: { g_tk: 5381, platform: 'yqq', ct: 24, cv: 0 },
+    req: {
+      module: 'QQConnectLogin.LoginServer',
+      method: 'QQLogin',
+      param: { code: authCode },
+    },
+  };
+  hostLog('qr.login exchanging qq code, length=' + authCode.length);
+  const resp = await requestWithRetry({
+    url: MUSICU_URL,
+    method: 'POST',
+    headers: buildHeaders({
+      'Content-Type': 'application/json; charset=utf-8',
+      'Origin': 'https://y.qq.com',
+    }, ''),
+    body: JSON.stringify(payload),
+  });
+  const status = responseStatus(resp);
+  if (status >= 400) throw new Error('QQ 扫码登录失败（HTTP ' + status + '）');
+  const j = parseJsonResponse(resp, 'QQ 扫码登录');
+  const topCode = toInt(j.code, 0);
+  const mod = asMap(j.req || j.req_0);
+  const modCodeRaw = mod.code !== undefined && mod.code !== null ? toInt(mod.code, topCode) : topCode;
+  if (modCodeRaw === 1000) {
+    throw new Error('QQ 扫码登录失败：登录凭证已过期或无效，请刷新二维码重试');
   }
+  if (topCode !== 0 || modCodeRaw !== 0) {
+    const detail = moduleMessage(mod, '') || toStr(j.message || j.msg) || ('错误码 ' + (modCodeRaw || topCode));
+    throw new Error('QQ 扫码登录失败：' + detail);
+  }
+  const d = asMap(mod.data);
+  const respCookies = parseSetCookiePairs(responseHeaderValue(resp, 'set-cookie'));
+  const dataKey = toStr(d.musickey || d.music_key || d.qqmusic_key || d.qm_keyst || d.authst || d.strMusicKey);
+  const cookieKey = toStr(respCookies.qm_keyst || respCookies.qqmusic_key || respCookies.musickey);
+  const musickey = dataKey || cookieKey;
+  if (!musickey) throw new Error('QQ 扫码登录失败：接口未返回登录凭证');
+  const dataUid = qqNormalizeNumericId(
+    d.musicid !== undefined ? d.musicid
+      : (d.str_musicid !== undefined ? d.str_musicid
+        : (d.userid !== undefined ? d.userid : d.uin)),
+  );
+  const cookieUid = qqNormalizeNumericId(
+    respCookies.uin || respCookies.qqmusic_uin || respCookies.p_uin || respCookies.luin || respCookies.ptui_loginuin,
+  );
+  const uid = dataUid || cookieUid;
+  if (!uid) throw new Error('QQ 扫码登录失败：接口未返回账号信息');
+  const nowSec = String(Math.floor(Date.now() / 1000));
+  const newJar = {};
+  const ckNames = Object.keys(respCookies);
+  for (let i = 0; i < ckNames.length; i++) {
+    const ckName = sanitizeCookieName(ckNames[i]);
+    const ckValue = sanitizeCookieValue(respCookies[ckNames[i]]);
+    if (ckName && ckValue && keepCookie(ckName)) newJar[ckName] = ckValue;
+  }
+  newJar.qm_keyst = musickey;
+  newJar.qqmusic_key = musickey;
+  newJar.musickey = musickey;
+  newJar.uin = uid;
+  newJar.qqmusic_uin = uid;
+  const loginTypeRaw = d.loginType !== undefined && d.loginType !== null ? toInt(d.loginType, 1) : 1;
+  newJar.tmeLoginType = String(loginTypeRaw > 0 ? loginTypeRaw : 1);
+  const createTime = toInt(d.musickeyCreateTime || d.musickey_createtime, 0);
+  newJar.psrf_musickey_createtime = String(createTime > 0 ? createTime : nowSec);
+  const dataOpenid = toStr(d.openid || d.openId || d.strOpenid || respCookies.psrf_qqopenid || respCookies.openid);
+  if (dataOpenid) newJar.psrf_qqopenid = dataOpenid;
+  const dataUnionid = toStr(d.encryptUin || d.encrypt_uin || d.unionid || d.unionId || d.strUnionid || respCookies.psrf_qqunionid);
+  if (dataUnionid) {
+    newJar.psrf_qqunionid = dataUnionid;
+    if (toStr(d.encryptUin || d.encrypt_uin)) newJar.euin = toStr(d.encryptUin || d.encrypt_uin);
+  }
+  const dataAccessToken = toStr(d.access_token || d.accessToken);
+  if (dataAccessToken) newJar.psrf_qqaccess_token = dataAccessToken;
+  const dataRefreshToken = toStr(d.refresh_token || d.refreshToken);
+  if (dataRefreshToken) newJar.psrf_qqrefresh_token = dataRefreshToken;
+  const accessExpires = toStr(d.expired_at || d.expiredAt || d.psrf_access_token_expiresAt);
+  if (accessExpires) newJar.psrf_access_token_expiresAt = accessExpires;
+  const r = await fetchAccountByCookie(newJar);
+  if (!r.ok) throw new Error(r.message || 'QQ 扫码登录失败：登录态校验未通过');
+  // 校验成功后才替换并落盘，避免无效凭证写入 state.json。
+  cookieJar = parseCookieText(cookieHeaderFromJar(newJar));
+  account = normalizeAccount(r.account);
+  if (account.userId > 0 && !account.avatarUrl) account.avatarUrl = qlogoAvatar(account.userId);
+  saveState();
+  hostLog('qr.login authorized channel=qq uid=' + account.userId);
+  return account;
+}
+
+async function pollWechatQr(key, sess) {
   const url = WECHAT_QR_POLL_URL + '?' + buildQuery({ uuid: sess.uuid, _: Date.now() });
   let text = '';
   try {
@@ -3835,8 +4113,8 @@ async function authQrPoll(params) {
       what: '查询扫码状态',
     });
   } catch (e) {
-    hostLog('qr.poll network error: ' + msgOf(e));
-    return { status: 'waiting', message: '正在等待扫码结果，请稍后重试' };
+    hostLog('qr.poll network error channel=wechat: ' + msgOf(e));
+    return { status: 'waiting', message: '网络异常，正在等待扫码结果，请稍后重试' };
   }
   const mCode = /wx_errcode\s*=\s*(\d+)/.exec(text);
   const errcode = mCode ? toInt(mCode[1], 408) : 408;
@@ -3848,7 +4126,7 @@ async function authQrPoll(params) {
       delete qrSessions[key];
       return { status: 'authorized', message: '登录成功', account: acc };
     } catch (e) {
-      hostLog('qr.poll authorized but exchange failed: ' + msgOf(e));
+      hostLog('qr.poll authorized but exchange failed channel=wechat: ' + msgOf(e));
       return { status: 'failed', message: msgOf(e) };
     }
   }
@@ -3862,6 +4140,92 @@ async function authQrPoll(params) {
   }
   sess.status = 'waiting';
   return { status: 'waiting', message: '请使用微信扫码登录 QQ 音乐' };
+}
+
+async function pollQqQr(key, sess) {
+  let res;
+  try {
+    res = await qqConnectPollState(sess);
+  } catch (e) {
+    hostLog('qr.poll network error channel=qq: ' + msgOf(e));
+    return { status: 'failed', message: '查询 QQ 扫码状态失败：网络异常，请稍后重试' };
+  }
+  if (res.code !== 0) {
+    hostLog('qr.poll qq api error code=' + toInt(res.code, 0));
+    if (res.code === 41001) {
+      delete qrSessions[key];
+      return { status: 'expired', message: '二维码已失效，请重新生成' };
+    }
+    if (res.code === 44001) {
+      delete qrSessions[key];
+      return { status: 'failed', message: 'QQ 扫码登录触发风控拦截，请稍后重试或刷新二维码' };
+    }
+    if (res.code === 49001) {
+      return { status: 'failed', message: 'QQ 扫码服务繁忙，请稍后重试' };
+    }
+    return { status: 'failed', message: '查询 QQ 扫码状态失败：' + (res.message || ('错误码 ' + res.code)) };
+  }
+  const d = asMap(res.json && res.json.data);
+  const st = toStr(d.status).toUpperCase();
+  if (st === 'QR_WAITING') {
+    sess.status = 'waiting';
+    return { status: 'waiting', message: '请使用 QQ 扫码登录 QQ 音乐' };
+  }
+  if (st === 'QR_SCANNED') {
+    sess.status = 'scanned';
+    return { status: 'scanned', message: '已扫描，请在手机上确认登录' };
+  }
+  if (st === 'QR_EXPIRED') {
+    delete qrSessions[key];
+    return { status: 'expired', message: '二维码已过期，请重新生成' };
+  }
+  if (st === 'QR_CANCELED' || st === 'QR_CANCELLED') {
+    delete qrSessions[key];
+    return { status: 'failed', message: '已在手机上取消登录，请重新生成二维码' };
+  }
+  if (/REJECT|DENY|DENIED|REFUSE/.test(st)) {
+    delete qrSessions[key];
+    return { status: 'failed', message: 'QQ 登录请求已被拒绝，请重新生成二维码' };
+  }
+  if (st === 'QR_CONFIRMED') {
+    const redirectUri = toStr(d.redirectUri || d.redirect_uri);
+    const authCode = extractQqAuthCode(redirectUri);
+    delete qrSessions[key];
+    if (!authCode) {
+      hostLog('qr.poll qq confirmed without auth code');
+      return { status: 'failed', message: 'QQ 扫码登录失败：未获取到授权码，请刷新二维码重试' };
+    }
+    try {
+      const acc = await exchangeQqCode(authCode);
+      return { status: 'authorized', message: '登录成功', account: acc };
+    } catch (e) {
+      hostLog('qr.poll qq exchange failed: ' + msgOf(e));
+      return { status: 'failed', message: msgOf(e) };
+    }
+  }
+  hostLog('qr.poll qq unknown status=' + st.slice(0, 40));
+  return { status: 'failed', message: 'QQ 扫码状态异常，请刷新二维码重试' };
+}
+
+async function authQrPoll(params) {
+  const p = asMap(params);
+  const key = toStr(p.key);
+  const sess = key ? qrSessions[key] : null;
+  if (!sess) return { status: 'expired', message: '二维码已失效，请重新生成' };
+  const channel = sess.channel === QR_CHANNEL_QQ ? QR_CHANNEL_QQ : QR_CHANNEL_WECHAT;
+  if (p.channel !== undefined && p.channel !== null && toStr(p.channel) !== '') {
+    const requested = toStr(p.channel);
+    if (requested !== channel) {
+      return { status: 'failed', message: '二维码会话与当前扫码通道不匹配，请重新生成二维码' };
+    }
+  }
+  const ttl = channel === QR_CHANNEL_QQ ? QQ_QR_TTL_MS : WECHAT_QR_TTL_MS;
+  if (Date.now() - toInt(sess.createdAt, 0) > ttl) {
+    delete qrSessions[key];
+    return { status: 'expired', message: '二维码已过期，请重新生成' };
+  }
+  if (channel === QR_CHANNEL_QQ) return await pollQqQr(key, sess);
+  return await pollWechatQr(key, sess);
 }
 
 // ---------------------------------------------------------------------------
@@ -6054,7 +6418,7 @@ async function dispatch(method, params) {
     case 'auth.logout':
       return await logoutAccount();
     case 'auth.qr.create':
-      return await authQrCreate();
+      return await authQrCreate(p);
     case 'auth.qr.poll':
       return await authQrPoll(p);
     case 'auth.login.phone':
