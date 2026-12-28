@@ -1,0 +1,76 @@
+name: Apply QQMusic 2026.12.28.1 update
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-qqmusic-2026-12-28-1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download and verify plugin files
+        env:
+          URL_PLUGIN: https://aka.doubaocdn.com/s/1w9Oz4b7PG
+          URL_README: https://aka.doubaocdn.com/s/P6VxiQi8E8
+          URL_PLAYLIST_TEST: https://aka.doubaocdn.com/s/vMHIluPklJ
+          URL_ARTISTS_TEST: https://aka.doubaocdn.com/s/GSVn2CKApz
+          URL_QR_TEST: https://aka.doubaocdn.com/s/OkyIPdPY25
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+          const files = [
+            ['plugins/qqmusic/plugin.js', process.env.URL_PLUGIN, '79d9dede5af26c9eeeb690780c8d251d1f378b28429c6abf59d20e7eaf8e4834'],
+            ['README.md', process.env.URL_README, 'e32a798e6a028f3888a8ae73efd99fd573c33a6dcdfd1c0a6e8ee9330d05f984'],
+            ['tests/qqmusic_playlist_kind_test.js', process.env.URL_PLAYLIST_TEST, '7bef6e69997168ae750f152d3ab3c4b3c2897e1d59ce3a08d5239fccabc00bd9'],
+            ['tests/qqmusic_subscribed_artists_test.js', process.env.URL_ARTISTS_TEST, '6611dd9e927c658895417537bb403dbb47ff967c038794c2d5d3dee69e0b7e7f'],
+            ['tests/qqmusic_qr_login_test.js', process.env.URL_QR_TEST, 'acb09c95c96f1c7b770ca03a601bbb1f01f8a5072ff4147172dfc9cd1ba33e1b'],
+          ];
+          (async () => {
+            for (const [file, url, expected] of files) {
+              const resp = await fetch(url);
+              if (!resp.ok) throw new Error('download failed ' + file + ' HTTP ' + resp.status);
+              const buf = Buffer.from(await resp.arrayBuffer());
+              const sha = crypto.createHash('sha256').update(buf).digest('hex');
+              if (sha !== expected) throw new Error('sha mismatch ' + file + ' ' + sha + ' != ' + expected);
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, buf);
+              console.log(file, buf.length, sha);
+            }
+          })().catch((e) => { console.error(e); process.exit(1); });
+          NODE
+
+      - name: Commit changes to main
+        run: |
+          set -euo pipefail
+          git config user.name 'Rinagi'
+          git config user.email '106035468+ciaotanjiajun@users.noreply.github.com'
+          git add plugins/qqmusic/plugin.js README.md tests/qqmusic_playlist_kind_test.js tests/qqmusic_subscribed_artists_test.js tests/qqmusic_qr_login_test.js
+          if git diff --cached --quiet; then
+            echo 'No file changes to commit'
+          else
+            git commit -m 'feat(qqmusic): support QQ QR login and update docs for 2026.12.28.1'
+            git push origin HEAD:main
+          fi
+
+      - name: Dispatch release workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          sleep 3
+          gh workflow run release-qqmusic.yml --ref main
