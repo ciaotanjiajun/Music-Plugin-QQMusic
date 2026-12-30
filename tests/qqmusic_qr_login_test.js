@@ -6,7 +6,7 @@ const path = require('path');
 
 const pluginPath = path.join(__dirname, '..', 'plugins', 'qqmusic', 'plugin.js');
 const source = fs.readFileSync(pluginPath, 'utf8');
-const EXPECTED_VERSION = '2026.12.29';
+const EXPECTED_VERSION = '2026.12.31.1';
 
 const QQ_QR_URL = 'http://txz.qq.com/p?k=QQ_TEST_QR_KEY&f=716027609';
 const QQ_QR_TOKEN = 'QQ_QR_TOKEN_SECRET_1234567890';

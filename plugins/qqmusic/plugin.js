@@ -3,7 +3,7 @@
  *
  * @id qqmusic
  * @name QQ音乐
- * @version 2026.12.29
+ * @version 2026.12.31.1
  * @author ciaotanjiajun
  * @description QQ音乐在线源
  * @capabilities search,track,stream,lyric,recommend,recommend.public,recommend.daily,fm,playlist,playlist.sections,playlist.liked,playlist.created,artist,album,chart,mv,comment,auth,auth.cookie,auth.qr,user,user.follows,user.followers,user.subscribedArtists,user.subscribedAlbums
@@ -13,7 +13,7 @@
 
 const PLUGIN_ID = 'qqmusic';
 const PLUGIN_NAME = 'QQ音乐';
-const PLUGIN_VERSION = '2026.12.29';
+const PLUGIN_VERSION = '2026.12.31.1';
 const PROTOCOL_VERSION = 1;
 const UPDATE_URL = 'https://github.com/ciaotanjiajun/Music-Plugin-QQMusic/releases/latest/download/qqmusic.js';
 const CAPABILITIES = [
@@ -672,16 +672,83 @@ function qrcContentToLrc(content) {
     const line = lines[i].replace(/\r$/, '');
     const m = line.match(/^\[(\d+),(\d+)\]([\s\S]*)$/);
     if (!m) {
-      if (line.trim()) out.push(line.trim());
+      const cleanLine = line.replace(/\(\d+,\d+(?:,[^)]*)?\)/g, '').trim();
+      if (cleanLine) out.push(cleanLine);
       continue;
     }
     qrcLines++;
     const start = parseInt(m[1], 10);
-    const text = m[3].replace(/\(\d+,\d+\)/g, '').replace(/\s+/g, ' ').trim();
+    const text = m[3].replace(/\(\d+,\d+(?:,[^)]*)?\)/g, '').replace(/\s+/g, ' ').trim();
     out.push(qrcMsToLrcTime(start) + text);
   }
   if (!qrcLines) return src;
   return out.join('\n');
+}
+// QRC 逐词原文转 YRC：保留行与词的绝对毫秒时间，统一补全第三个标记字段。
+// 同时兼容 QQ 原始 QRC 的 `词(start,dur)` 后缀格式与 `(start,dur,mark)词` 前缀格式。
+function qrcContentToYrc(content) {
+  try {
+    const src = toStr(content);
+    if (!src) return '';
+    const lines = src.split(/\r?\n/);
+    const out = [];
+    const wordRe = /\((\d+),(\d+)(?:,([^)]*))?\)/g;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\r$/, '');
+      const m = line.match(/^\[(\d+),(\d+)\]([\s\S]*)$/);
+      if (!m) continue;
+      const lineStart = parseInt(m[1], 10);
+      const lineDur = parseInt(m[2], 10);
+      if (!isFinite(lineStart) || !isFinite(lineDur)) continue;
+      const rest = m[3] || '';
+      const matches = [];
+      wordRe.lastIndex = 0;
+      let wm;
+      while ((wm = wordRe.exec(rest)) !== null) matches.push(wm);
+      if (!matches.length) continue;
+      const tokens = [];
+      let hasText = false;
+      const suffixLayout = matches[0].index > 0;
+      if (suffixLayout) {
+        // QQ 音乐 QRC 原文：`词(start,dur)词(start,dur)`，文本位于时间戳之前。
+        let prevEnd = 0;
+        for (let j = 0; j < matches.length; j++) {
+          const cur = matches[j];
+          const text = rest.slice(prevEnd, cur.index);
+          prevEnd = cur.index + cur[0].length;
+          const start = parseInt(cur[1], 10);
+          const dur = parseInt(cur[2], 10);
+          if (!isFinite(start) || !isFinite(dur)) continue;
+          const mark = cur[3] !== undefined && toStr(cur[3]) !== '' ? toStr(cur[3]) : '0';
+          tokens.push({ start: start, dur: dur, mark: mark, text: text });
+          if (text.trim()) hasText = true;
+        }
+      } else {
+        // 标准 YRC 前缀格式：`(start,dur,mark)词`。
+        for (let j = 0; j < matches.length; j++) {
+          const cur = matches[j];
+          const next = j + 1 < matches.length ? matches[j + 1] : null;
+          const text = rest.slice(cur.index + cur[0].length, next ? next.index : rest.length);
+          const start = parseInt(cur[1], 10);
+          const dur = parseInt(cur[2], 10);
+          if (!isFinite(start) || !isFinite(dur)) continue;
+          const mark = cur[3] !== undefined && toStr(cur[3]) !== '' ? toStr(cur[3]) : '0';
+          tokens.push({ start: start, dur: dur, mark: mark, text: text });
+          if (text.trim()) hasText = true;
+        }
+      }
+      if (!hasText || !tokens.length) continue;
+      let outLine = '[' + lineStart + ',' + lineDur + ']';
+      for (let k = 0; k < tokens.length; k++) {
+        const tk = tokens[k];
+        outLine += '(' + tk.start + ',' + tk.dur + ',' + tk.mark + ')' + tk.text;
+      }
+      out.push(outLine);
+    }
+    return out.join('\n');
+  } catch (_e) {
+    return '';
+  }
 }
 function parseLrcTimestampsMs(lrc) {
   const out = [];
@@ -717,38 +784,99 @@ function alignRomajiTimeline(romaji, lrc) {
   }
   return lines.join('\n');
 }
-function extractQrcText(xml) {
+function extractQrcRawContent(xml) {
   const s = toStr(xml);
   if (!s) return '';
-  const m = s.match(/LyricContent\s*=\s*"([\s\S]*?)"\s*\/>/i) || s.match(/LyricContent\s*=\s*'([\s\S]*?)'\s*\/>/i);
-  if (!m) return '';
-  const content = decodeEntities(m[1]);
+  const m = s.match(/LyricContent\s*=\s*"([\s\S]*?)"\s*\/?>/i) || s.match(/LyricContent\s*=\s*'([\s\S]*?)'\s*\/?>/i);
+  return m ? decodeEntities(m[1]) : '';
+}
+function extractQrcText(xml) {
+  const content = extractQrcRawContent(xml);
   return content ? qrcContentToLrc(content) : '';
 }
+function isEncryptedQrcHex(v) {
+  const s = toStr(v);
+  return s.length >= 32 && s.length % 16 === 0 && /^[0-9a-fA-F]+$/.test(s);
+}
+// 将已解码的 QRC XML / QRC 原文 / 普通 LRC 文本拆成行级 LRC 与逐词 YRC。
+function decodeQrcTextPayload(rawText) {
+  const text = typeof rawText === 'string' ? rawText : String(rawText === undefined || rawText === null ? '' : rawText);
+  if (!text || !text.trim()) return { lrc: '', yrc: '' };
+  let content = text;
+  if (/<QrcInfos\b|<LyricInfo\b|<LyricContent\b/i.test(content)) {
+    const extracted = extractQrcRawContent(content);
+    if (!extracted) return { lrc: '', yrc: '' };
+    content = extracted;
+  }
+  const hasTimedQrc = /(?:^|\n)\s*\[\d+,\d+\]/.test(content);
+  if (!hasTimedQrc) return { lrc: content, yrc: '' };
+  const yrc = qrcContentToYrc(content);
+  const lrc = qrcContentToLrc(content);
+  return { lrc: lrc, yrc: yrc };
+}
+function decodeQrcEncryptedContent(rawHex) {
+  try {
+    const bytes = qdesDecryptHex(rawHex);
+    let text = utf8BytesToString(bytes);
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    return decodeQrcTextPayload(text);
+  } catch (_e) {
+    return null;
+  }
+}
+function decodeLyricFieldWithYrc(v) {
+  const raw = toStr(v);
+  if (!raw) return { lrc: '', yrc: '' };
+  if (isEncryptedQrcHex(raw)) {
+    const q = decodeQrcEncryptedContent(raw);
+    return q || { lrc: '', yrc: '' };
+  }
+  if (/<QrcInfos\b|<LyricInfo\b|<LyricContent\b/i.test(raw)) {
+    return decodeQrcTextPayload(decodeEntities(raw));
+  }
+  const lrcText = decodeLyricField(raw);
+  if (!lrcText) return { lrc: '', yrc: '' };
+  return decodeQrcTextPayload(lrcText);
+}
+function decodeOptionalTextFieldWithYrc(v) {
+  const raw = toStr(v);
+  if (!raw) return { text: '', yrc: '', failed: false, rawPresent: false };
+  if (isEncryptedQrcHex(raw)) {
+    const q = decodeQrcEncryptedContent(raw);
+    if (q && (q.lrc || q.yrc)) return { text: q.lrc, yrc: q.yrc || '', failed: false, rawPresent: true };
+    return { text: '', yrc: '', failed: true, rawPresent: true };
+  }
+  if (/<QrcInfos\b|<LyricInfo\b|<LyricContent\b/i.test(raw)) {
+    const q = decodeQrcTextPayload(decodeEntities(raw));
+    return { text: q.lrc, yrc: q.yrc || '', failed: false, rawPresent: false };
+  }
+  const text = decodeOptionalTextField(raw);
+  if (!text) return { text: '', yrc: '', failed: false, rawPresent: false };
+  const q = decodeQrcTextPayload(text);
+  return { text: q.lrc, yrc: q.yrc || '', failed: false, rawPresent: false };
+}
 function decodeQrcRomaHex(hex) {
-  const bytes = qdesDecryptHex(hex);
-  let text = utf8BytesToString(bytes);
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-  const lrc = extractQrcText(text);
-  if (lrc) return lrc;
-  // 少数数据可能直接是未包裹 XML 的 LRC 文本。
-  if (text.indexOf('[') >= 0) return qrcContentToLrc(text);
+  try {
+    const bytes = qdesDecryptHex(hex);
+    let text = utf8BytesToString(bytes);
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const lrc = extractQrcText(text);
+    if (lrc) return lrc;
+    // 少数数据可能直接是未包裹 XML 的 LRC 文本。
+    if (text.indexOf('[') >= 0) return qrcContentToLrc(text);
+  } catch (_e) {}
   return '';
 }
 function decodeRomaField(v) {
   const raw = toStr(v);
-  if (!raw) return { text: '', failed: false, rawPresent: false };
-  if (/^[0-9a-fA-F]+$/.test(raw) && raw.length >= 32 && raw.length % 16 === 0) {
-    try {
-      const text = decodeQrcRomaHex(raw);
-      if (text) return { text: text, failed: false, rawPresent: true };
-      return { text: '', failed: true, rawPresent: true };
-    } catch (_e) {
-      return { text: '', failed: true, rawPresent: true };
-    }
+  if (!raw) return { text: '', yrc: '', failed: false, rawPresent: false };
+  if (isEncryptedQrcHex(raw)) {
+    const q = decodeQrcEncryptedContent(raw);
+    if (q && (q.lrc || q.yrc)) return { text: q.lrc, yrc: q.yrc || '', failed: false, rawPresent: true };
+    return { text: '', yrc: '', failed: true, rawPresent: true };
   }
-  const text = decodeOptionalTextField(v);
-  return { text: text, failed: false, rawPresent: false };
+  const res = decodeOptionalTextFieldWithYrc(v);
+  return { text: res.text, yrc: res.yrc || '', failed: res.failed, rawPresent: res.rawPresent };
 }
 
 function decodeLyricField(v) {
@@ -1830,7 +1958,7 @@ async function streamResolve(params) {
 }
 
 // ---------------------------------------------------------------------------
-// 歌词（行级 + 翻译 + withRomaji 门控音译；yrc/ytlrc/yromalrc 恒为空串，由宿主回退线性进度）
+// 歌词（行级 LRC + 翻译 + 音译 + QRC/YRC 逐词时间；异常字段降级为空串）
 // ---------------------------------------------------------------------------
 
 async function fetchLyricPrimaryOnce(mid, id, noCookie) {
@@ -1844,7 +1972,7 @@ async function fetchLyricPrimaryOnce(mid, id, noCookie) {
         songMID: mid || '',
         songID: id,
         type: 0,
-        qrc: 0,
+        qrc: 1,
         crypt: 0,
         trans: 1,
         roma: 1,
@@ -1865,27 +1993,43 @@ async function fetchLyricPrimaryOnce(mid, id, noCookie) {
       body: JSON.stringify(payload),
     });
   } catch (e) {
-    return { ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   const http = responseStatus(resp);
   const respLen = responseLength(resp);
   if (http !== 200) {
-    return { ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   let j;
   try {
     j = parseJsonResponse(resp, '获取歌词');
   } catch (e) {
-    return { ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   const mod = asMap(j.lyric || j.req_0);
   const code = toInt(mod.code, 0);
   if (code !== 0) {
-    return { ok: false, kind: 'code', http: http, respLen: respLen, code: code, msg: moduleMessage(mod, '错误码 ' + code), error: '', lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'code', http: http, respLen: respLen, code: code, msg: moduleMessage(mod, '错误码 ' + code), error: '',
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   const d = asMap(mod.data);
-  const lrc = decodeLyricField(d.lyric);
-  const translated = decodeOptionalTextField(d.trans);
+  const lyricRes = decodeLyricFieldWithYrc(d.lyric);
+  const lrc = lyricRes.lrc;
+  const yrc = lyricRes.yrc || '';
+  const transRes = decodeOptionalTextFieldWithYrc(d.trans);
+  const translated = transRes.text;
+  const ytlrc = transRes.yrc || '';
   const romaRes = decodeRomaField(d.roma);
   return {
     ok: true,
@@ -1898,6 +2042,9 @@ async function fetchLyricPrimaryOnce(mid, id, noCookie) {
     lrc: lrc,
     translated: translated,
     romaji: romaRes.text,
+    yrc: yrc,
+    ytlrc: ytlrc,
+    yromalrc: romaRes.yrc || '',
     romaFailed: romaRes.failed,
   };
 }
@@ -1918,18 +2065,27 @@ async function fetchLyricFallbackOnce(mid, id) {
       headers: buildHeaders({ Referer: 'https://y.qq.com/lyric/' + encodeURIComponent(mid) + '.html' }, ''),
     });
   } catch (e) {
-    return { ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'request_failed', http: 0, respLen: 0, code: null, msg: '', error: msgOf(e),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   const http = responseStatus(resp);
   const respLen = responseLength(resp);
   if (http !== 200) {
-    return { ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'http_error', http: http, respLen: respLen, code: null, msg: '', error: 'HTTP ' + (http || '未知'),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   let j;
   try {
     j = parseJsonResponse(resp, '备用歌词接口');
   } catch (e) {
-    return { ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e), lrc: '', translated: '', romaji: '' };
+    return {
+      ok: false, kind: 'parse_failed', http: http, respLen: respLen, code: null, msg: '', error: msgOf(e),
+      lrc: '', translated: '', romaji: '', yrc: '', ytlrc: '', yromalrc: '',
+    };
   }
   const code = toInt(j.code, 0);
   if (code !== 0) {
@@ -1944,10 +2100,14 @@ async function fetchLyricFallbackOnce(mid, id) {
       lrc: '',
       translated: '',
       romaji: '',
+      yrc: '',
+      ytlrc: '',
+      yromalrc: '',
     };
   }
-  const lrc = decodeLyricField(j.lyric);
-  const translated = decodeOptionalTextField(j.trans || j.translated);
+  const lyricRes = decodeLyricFieldWithYrc(j.lyric);
+  const lrc = lyricRes.lrc;
+  const transRes = decodeOptionalTextFieldWithYrc(j.trans || j.translated);
   const romaRes = decodeRomaField(j.roma || j.romalrc);
   return {
     ok: true,
@@ -1958,8 +2118,11 @@ async function fetchLyricFallbackOnce(mid, id) {
     msg: '',
     error: '',
     lrc: lrc,
-    translated: translated,
+    translated: transRes.text,
     romaji: romaRes.text,
+    yrc: lyricRes.yrc || '',
+    ytlrc: transRes.yrc || '',
+    yromalrc: romaRes.yrc || '',
     romaFailed: romaRes.failed,
   };
 }
@@ -1984,11 +2147,13 @@ function logLyricAttempt(tag, id, mid, attempt, r) {
     return;
   }
   if (r.kind === 'empty') {
-    hostLog(head + ' status=empty code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=0 transLen=' + (r.translated || '').length + tail);
+    hostLog(head + ' status=empty code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=0 transLen=' + ((r.translated || '').length) + tail);
     return;
   }
   hostLog(head + ' status=ok code=0 http=' + r.http + ' respLen=' + r.respLen + ' lrcLen=' + r.lrc.length +
-    ' transLen=' + r.translated.length + ' romaLen=' + r.romaji.length + (r.romaFailed ? ' romaFailed=true' : '') + tail);
+    ' transLen=' + (r.translated || '').length + ' romaLen=' + (r.romaji || '').length +
+    ' yrcLen=' + ((r.yrc || '').length) + ' ytlrcLen=' + ((r.ytlrc || '').length) + ' yromalrcLen=' + ((r.yromalrc || '').length) +
+    (r.romaFailed ? ' romaFailed=true' : '') + tail);
 }
 
 async function lyricGet(params) {
@@ -2043,6 +2208,9 @@ async function lyricGet(params) {
   let lrc = '';
   let translated = '';
   let romaji = '';
+  let yrc = '';
+  let ytlrc = '';
+  let yromalrc = '';
   let responded = false;
   let primaryCode = null;
   let primaryMsg = '';
@@ -2056,9 +2224,14 @@ async function lyricGet(params) {
 
   function applyLyric(r) {
     lrc = r.lrc || '';
+    yrc = r.yrc || '';
+    ytlrc = r.ytlrc || '';
     if (r.translated) translated = r.translated;
     if (r.romaFailed) romajiFailed = true;
-    if (wantRomaji && r.romaji) romaji = alignRomajiTimeline(r.romaji, lrc);
+    if (wantRomaji) {
+      if (r.romaji) romaji = alignRomajiTimeline(r.romaji, lrc);
+      yromalrc = r.yromalrc || '';
+    }
   }
 
   if (mid) {
@@ -2160,17 +2333,21 @@ async function lyricGet(params) {
     message = '音译歌词解析失败，请稍后重试';
   }
 
+  const outYrc = lrc ? yrc : '';
+  const outYtlrc = lrc ? ytlrc : '';
+  const outYromalrc = lrc && wantRomaji ? yromalrc : '';
   hostLog('lyric.result id=' + id + ' mid=' + (mid || '-') + ' source=' + (lrc ? 'ok' : (hadHardFailure ? 'failed' : (responded ? 'empty' : 'failed'))) +
     ' primary=' + primaryState + ' fallback=' + fallbackState + ' lrcLen=' + lrc.length +
-    ' transLen=' + translated.length + ' romaLen=' + (wantRomaji ? romaji.length : 0) + ' message=' + message);
+    ' transLen=' + translated.length + ' romaLen=' + (wantRomaji ? romaji.length : 0) +
+    ' yrcLen=' + outYrc.length + ' ytlrcLen=' + outYtlrc.length + ' yromalrcLen=' + outYromalrc.length + ' message=' + message);
 
   return {
     lrc: lrc,
     translated: lrc ? translated : '',
     romaji: lrc && wantRomaji ? romaji : '',
-    yrc: '',
-    ytlrc: '',
-    yromalrc: '',
+    yrc: outYrc,
+    ytlrc: outYtlrc,
+    yromalrc: outYromalrc,
     message: message,
   };
 }
