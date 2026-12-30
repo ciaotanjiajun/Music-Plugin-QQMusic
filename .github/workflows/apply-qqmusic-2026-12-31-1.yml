@@ -1,0 +1,60 @@
+name: Apply QQMusic 2026.12.31.1 update
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-qqmusic-2026-12-31-1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download files, verify, commit and push
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('fs');
+          const path = require('path');
+          const crypto = require('crypto');
+          const files = [
+            { path: 'plugins/qqmusic/plugin.js', url: 'https://aka.doubaocdn.com/s/awqiBx4slA', sha: '7fe452fec59193a6efc073993f75f3620ad81e3972a47b62a39d0728c7814d53' },
+            { path: 'README.md', url: 'https://aka.doubaocdn.com/s/n2McdIGbOh', sha: '0d00043baa8451af54872d077cba508a10e8fc34f57737f3e558b4a49e3ddf9f' },
+            { path: 'tests/qqmusic_playlist_kind_test.js', url: 'https://aka.doubaocdn.com/s/c8V4beZfsV', sha: '6b7e20da9ff02b7e98e01ff7f7f10db201c76bc68ec5c390bf11488b4db9f8f8' },
+            { path: 'tests/qqmusic_qr_login_test.js', url: 'https://aka.doubaocdn.com/s/pp9N5SUp7B', sha: '09260cf316928efd0ce05eb54c1e110b29fde7d257192c4ac40eab64e616e790' },
+            { path: 'tests/qqmusic_subscribed_artists_test.js', url: 'https://aka.doubaocdn.com/s/qGsBvDaW7z', sha: 'd438fa566f16e68a37e20e8dd09dc21bf6c71d6895503165fbf493d0b169e30f' },
+            { path: 'tests/qqmusic_yrc_lyric_test.js', url: 'https://aka.doubaocdn.com/s/d4me2aa2v9', sha: 'ca43d0311b6c38ab1c892e81b566439bf32956da4b4a7f557a3f135cabae78d0' }
+          ];
+          (async () => {
+            for (const f of files) {
+              const res = await fetch(f.url, { redirect: 'follow' });
+              if (!res.ok) throw new Error('download failed ' + f.path + ' ' + res.status);
+              const buf = Buffer.from(await res.arrayBuffer());
+              const actual = crypto.createHash('sha256').update(buf).digest('hex');
+              if (actual !== f.sha) throw new Error('sha256 mismatch for ' + f.path + ': ' + actual);
+              fs.mkdirSync(path.dirname(f.path), { recursive: true });
+              fs.writeFileSync(f.path, buf);
+              console.log('written ' + f.path + ' ' + buf.length + ' bytes');
+            }
+          })().catch((err) => { console.error(err.stack || err); process.exit(1); });
+          NODE
+          git config user.name Rinagi
+          git config user.email 106035468+ciaotanjiajun@users.noreply.github.com
+          git add plugins/qqmusic/plugin.js README.md tests/qqmusic_playlist_kind_test.js tests/qqmusic_qr_login_test.js tests/qqmusic_subscribed_artists_test.js tests/qqmusic_yrc_lyric_test.js
+          if git diff --cached --quiet; then
+            echo 'No changes to commit'
+          else
+            git commit -m 'feat(qqmusic): add QRC word-level lyrics for 2026.12.31.1'
+            git push origin HEAD:main
+          fi
